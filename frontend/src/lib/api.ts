@@ -1,9 +1,4 @@
-function defaultApiBaseUrl() {
-  const host = window.location.hostname || 'localhost';
-  return `${window.location.protocol}//${host}:8090/api`;
-}
-
-export const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? defaultApiBaseUrl();
+export const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
 
 async function request<T>(path: string, options?: RequestInit): Promise<T> {
   const token = localStorage.getItem('projectdocs_token');
@@ -15,7 +10,12 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
     headers.set('Content-Type', 'application/json');
   }
 
-  const response = await fetch(`${API_BASE_URL}${path}`, { ...options, headers });
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE_URL}${path}`, { ...options, headers });
+  } catch {
+    throw new Error('No se pudo conectar con el servidor. Verifica que Docker esté activo y vuelve a intentar.');
+  }
   if (!response.ok) {
     const error = await response.json().catch(() => null);
     throw new Error(error?.error?.message ?? `Error ${response.status}`);
