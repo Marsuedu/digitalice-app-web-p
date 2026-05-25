@@ -1,17 +1,26 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
+  Bell,
   CalendarDays,
   ChevronDown,
   ChevronRight,
+  Filter,
   FileText,
   FileUp,
   FolderKanban,
+  Grid3X3,
+  Home,
   LayoutDashboard,
   LogOut,
   MessageSquareText,
+  MoreVertical,
+  Plus,
   RefreshCw,
   Search,
+  Share2,
   ShieldCheck,
+  Star,
+  Table2,
   UploadCloud,
 } from 'lucide-react';
 import { api, Dashboard, DocumentItem, Project, User, WbsDependency, WbsItem } from './lib/api';
@@ -52,6 +61,7 @@ export function App() {
   const [selectedItem, setSelectedItem] = useState<WbsItem | null>(null);
   const [expanded, setExpanded] = useState<Set<number>>(new Set());
   const [filter, setFilter] = useState('');
+  const [viewMode, setViewMode] = useState<'sheet' | 'gantt'>('sheet');
   const [zoom, setZoom] = useState<'day' | 'week' | 'month'>('week');
   const [uploadOpen, setUploadOpen] = useState(false);
   const [state, setState] = useState<LoadState>('idle');
@@ -225,34 +235,67 @@ export function App() {
   return (
     <main className="app-shell">
       <aside className="side-menu">
-        <div className="brand">
-          <FolderKanban size={22} />
-          <div>
-            <strong>Project Docs</strong>
-            <span>{currentUser.organization_name ?? 'Demo'}</span>
-          </div>
+        <div className="rail-logo">
+          <FolderKanban size={20} />
         </div>
         <nav>
-          <button className="active" type="button"><LayoutDashboard size={17} /> Dashboard</button>
-          <button type="button"><FolderKanban size={17} /> Gantt WBS</button>
-          <button type="button"><FileText size={17} /> Documentos</button>
-          <button type="button"><MessageSquareText size={17} /> Comentarios</button>
-          <button type="button"><ShieldCheck size={17} /> Seguridad</button>
+          <button className="active" type="button"><Home size={18} /><span>Inicio</span></button>
+          <button type="button"><Bell size={18} /><span>Alertas</span></button>
+          <button type="button"><Search size={18} /><span>Buscar</span></button>
+          <button type="button"><FolderKanban size={18} /><span>Explorar</span></button>
+          <button type="button"><Grid3X3 size={18} /><span>Apps</span></button>
         </nav>
         <button className="logout-button" type="button" onClick={handleLogout}>
-          <LogOut size={17} />
-          Salir
+          <LogOut size={18} />
+          <span>Salir</span>
         </button>
       </aside>
 
+      <aside className="workspace-pane">
+        <div className="workspace-head">
+          <div className="workspace-icon"><FolderKanban size={18} /></div>
+          <div className="workspace-actions">
+            <Star size={16} />
+            <MoreVertical size={16} />
+          </div>
+        </div>
+        <h2>Proyectos Demo</h2>
+        <button type="button" className="workspace-add"><Plus size={16} /> Agregar al espacio</button>
+        <div className="workspace-tree">
+          <span className="tree-title"><ChevronDown size={15} /> Elementos del espacio</span>
+          {projects.map((project) => (
+            <button
+              type="button"
+              key={project.id}
+              className={selectedProjectId === project.id ? 'selected' : ''}
+              onClick={() => setSelectedProjectId(project.id)}
+            >
+              <FileText size={16} />
+              <span>{project.code}</span>
+            </button>
+          ))}
+        </div>
+      </aside>
+
       <header className="topbar">
+        <span>Quedan 30 días de prueba del plan de Negocios.</span>
+        <button type="button">Cambiar a una versión superior</button>
+      </header>
+
+      <section className="sheet-header">
+        <div className="sheet-title">
+          <div className="sheet-icon"><FileText size={18} /></div>
+          <div>
+            <h1>{selectedProject?.name ?? (state === 'loading' ? 'Cargando proyecto' : 'Sin proyectos')}</h1>
+            <span>{selectedProject?.client_name ?? currentUser.organization_name ?? 'Cliente demo'}</span>
+          </div>
+        </div>
         <div className="user-chip">
           <div>
             <strong>{currentUser.name}</strong>
             <span>{currentUser.email}</span>
           </div>
         </div>
-
         <div className="topbar-actions">
           <select
             value={selectedProjectId ?? ''}
@@ -268,22 +311,11 @@ export function App() {
           <button type="button" className="icon-button" onClick={() => selectedProjectId && loadProject(selectedProjectId)} title="Actualizar">
             <RefreshCw size={18} />
           </button>
-        </div>
-      </header>
-
-      {message && <div className="notice">{message}</div>}
-
-      <section className="project-strip">
-        <div>
-          <span className="eyebrow">{selectedProject?.client_name ?? 'Cliente'}</span>
-          <h1>{selectedProject?.name ?? (state === 'loading' ? 'Cargando proyecto' : 'Sin proyectos')}</h1>
-        </div>
-        <div className="project-meta">
-          <span><CalendarDays size={16} /> {formatDate(selectedProject?.start_date)} - {formatDate(selectedProject?.end_date)}</span>
-          <span className={`risk risk-${selectedProject?.risk_status ?? 'green'}`}>{selectedProject?.risk_status ?? 'green'}</span>
-          <span className="status-pill">{statusLabel[selectedProject?.status ?? ''] ?? selectedProject?.status}</span>
+          <button type="button" className="share-button"><Share2 size={17} /> Compartir</button>
         </div>
       </section>
+
+      {message && <div className="notice">{message}</div>}
 
       <section className="metrics-grid">
         <Metric label="Avance WBS" value={`${Math.round(Number(dashboard?.wbs.average_progress ?? selectedProject?.progress_percent ?? 0))}%`} />
@@ -293,11 +325,14 @@ export function App() {
       </section>
 
       <section className="workbench">
-        <div className="toolbar">
+        <div className="sheet-toolbar">
+          <button type="button" className={viewMode === 'sheet' ? 'active' : ''} onClick={() => setViewMode('sheet')}><Table2 size={16} /> Tabla</button>
+          <button type="button" className={viewMode === 'gantt' ? 'active' : ''} onClick={() => setViewMode('gantt')}><CalendarDays size={16} /> Gantt</button>
           <div className="search">
             <Search size={16} />
             <input value={filter} onChange={(event) => setFilter(event.target.value)} placeholder="Buscar WBS, responsable o estado" />
           </div>
+          <button type="button"><Filter size={16} /> Filtro</button>
           <div className="segmented">
             {(['day', 'week', 'month'] as const).map((option) => (
               <button key={option} type="button" className={zoom === option ? 'active' : ''} onClick={() => setZoom(option)}>
@@ -311,22 +346,28 @@ export function App() {
           </button>
         </div>
 
-        <div className="gantt-layout">
-          <div className="gantt-table">
-            <div className="gantt-head grid-row">
-              <span>WBS</span>
-              <span>Nombre</span>
-              <span>Resp.</span>
-              <span>%</span>
+        {viewMode === 'sheet' ? (
+          <div className="sheet-grid">
+            <div className="sheet-row sheet-columns">
+              <span>#</span>
+              <span>Phase/Task</span>
+              <span>Description</span>
+              <span>Owner</span>
+              <span>Status</span>
+              <span>Start Date</span>
+              <span>End Date</span>
+              <span>Priority</span>
+              <span>Docs</span>
             </div>
-            {visibleItems.map((item) => (
+            {visibleItems.map((item, index) => (
               <button
                 type="button"
                 key={item.id}
-                className={`grid-row gantt-row ${selectedItem?.id === item.id ? 'selected' : ''}`}
+                className={`sheet-row ${selectedItem?.id === item.id ? 'selected' : ''} row-${item.item_type}`}
                 onClick={() => setSelectedItem(item)}
               >
-                <span className="wbs-cell" style={{ paddingLeft: item.level * 18 }}>
+                <span className="row-number">{index + 1}</span>
+                <span className="sheet-task" style={{ paddingLeft: item.level * 22 }}>
                   {item.hasChildren && (
                     <span
                       className="tree-toggle"
@@ -338,34 +379,77 @@ export function App() {
                       {expanded.has(item.id) ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
                     </span>
                   )}
-                  {item.wbs_code}
+                  <strong>{item.wbs_code}</strong>
+                  {item.title}
                 </span>
-                <span className="title-cell">{item.title}</span>
+                <span>{item.item_type}</span>
                 <span>{item.owner_name ?? '-'}</span>
-                <span>{Math.round(Number(item.progress_percent))}%</span>
+                <span><StatusPill status={item.status} /></span>
+                <span>{formatDate(item.start_date)}</span>
+                <span>{formatDate(item.end_date)}</span>
+                <span><PriorityMark priority={item.priority} /></span>
+                <span>{documents.filter((document) => document.project_id === item.project_id).length}</span>
               </button>
             ))}
+            <button type="button" className="sheet-add-row"><Plus size={16} /> Nueva fila</button>
           </div>
-
-          <div className="timeline" style={{ '--columns': timeline.headers.length } as React.CSSProperties}>
-            <div className="timeline-head">
-              {timeline.headers.map((header) => (
-                <span key={header}>{header}</span>
+        ) : (
+          <div className="gantt-layout">
+            <div className="gantt-table">
+              <div className="gantt-head grid-row">
+                <span>WBS</span>
+                <span>Nombre</span>
+                <span>Resp.</span>
+                <span>%</span>
+              </div>
+              {visibleItems.map((item) => (
+                <button
+                  type="button"
+                  key={item.id}
+                  className={`grid-row gantt-row ${selectedItem?.id === item.id ? 'selected' : ''}`}
+                  onClick={() => setSelectedItem(item)}
+                >
+                  <span className="wbs-cell" style={{ paddingLeft: item.level * 18 }}>
+                    {item.hasChildren && (
+                      <span
+                        className="tree-toggle"
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          toggleExpanded(item.id);
+                        }}
+                      >
+                        {expanded.has(item.id) ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                      </span>
+                    )}
+                    {item.wbs_code}
+                  </span>
+                  <span className="title-cell">{item.title}</span>
+                  <span>{item.owner_name ?? '-'}</span>
+                  <span>{Math.round(Number(item.progress_percent))}%</span>
+                </button>
               ))}
             </div>
-            {visibleItems.map((item) => (
-              <button type="button" key={item.id} className="timeline-row" onClick={() => setSelectedItem(item)}>
-                <span
-                  className={`bar bar-${item.status} type-${item.item_type}`}
-                  style={barStyle(item, timeline.start, timeline.totalDays)}
-                  title={`${item.title} ${formatDate(item.start_date)} - ${formatDate(item.end_date)}`}
-                >
-                  <i style={{ width: `${Math.min(100, Number(item.progress_percent))}%` }} />
-                </span>
-              </button>
-            ))}
+
+            <div className="timeline" style={{ '--columns': timeline.headers.length } as React.CSSProperties}>
+              <div className="timeline-head">
+                {timeline.headers.map((header) => (
+                  <span key={header}>{header}</span>
+                ))}
+              </div>
+              {visibleItems.map((item) => (
+                <button type="button" key={item.id} className="timeline-row" onClick={() => setSelectedItem(item)}>
+                  <span
+                    className={`bar bar-${item.status} type-${item.item_type}`}
+                    style={barStyle(item, timeline.start, timeline.totalDays)}
+                    title={`${item.title} ${formatDate(item.start_date)} - ${formatDate(item.end_date)}`}
+                  >
+                    <i style={{ width: `${Math.min(100, Number(item.progress_percent))}%` }} />
+                  </span>
+                </button>
+              ))}
+            </div>
           </div>
-        </div>
+        )}
       </section>
 
       <aside className="detail-panel">
@@ -450,6 +534,15 @@ function Metric({ label, value }: { label: string; value: string }) {
       <strong>{value}</strong>
     </div>
   );
+}
+
+function StatusPill({ status }: { status: string }) {
+  return <span className={`sheet-status status-${status}`}>{statusLabel[status] ?? status}</span>;
+}
+
+function PriorityMark({ priority }: { priority: string }) {
+  const label = priority === 'critical' ? '!' : priority === 'high' ? '↑' : priority === 'medium' ? '–' : '↓';
+  return <span className={`priority-mark priority-${priority}`}>{label}</span>;
 }
 
 function Info({ label, value }: { label: string; value: string }) {
