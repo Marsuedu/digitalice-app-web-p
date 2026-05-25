@@ -1,7 +1,21 @@
-export const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:8080/api';
+function defaultApiBaseUrl() {
+  const host = window.location.hostname || 'localhost';
+  return `${window.location.protocol}//${host}:8090/api`;
+}
+
+export const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? defaultApiBaseUrl();
 
 async function request<T>(path: string, options?: RequestInit): Promise<T> {
-  const response = await fetch(`${API_BASE_URL}${path}`, options);
+  const token = localStorage.getItem('projectdocs_token');
+  const headers = new Headers(options?.headers);
+  if (token) {
+    headers.set('Authorization', `Bearer ${token}`);
+  }
+  if (options?.body && !(options.body instanceof FormData)) {
+    headers.set('Content-Type', 'application/json');
+  }
+
+  const response = await fetch(`${API_BASE_URL}${path}`, { ...options, headers });
   if (!response.ok) {
     const error = await response.json().catch(() => null);
     throw new Error(error?.error?.message ?? `Error ${response.status}`);
@@ -11,6 +25,12 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  login: (email: string, password: string) =>
+    request<{ data: { token: string; user: User } }>('/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email, password }),
+    }),
   getProjects: () => request<{ data: Project[] }>('/projects'),
   getDashboard: (projectId: number) => request<{ data: Dashboard }>(`/projects/${projectId}/dashboard`),
   getWbs: (projectId: number) => request<{ data: WbsItem[]; dependencies: WbsDependency[] }>(`/projects/${projectId}/wbs`),
@@ -20,6 +40,13 @@ export const api = {
       method: 'POST',
       body: formData,
     }),
+};
+
+export type User = {
+  id: number;
+  name: string;
+  email: string;
+  organization_name: string | null;
 };
 
 export type Project = {

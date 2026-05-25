@@ -25,10 +25,108 @@ textarea {
 .app-shell {
   min-height: 100vh;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 360px;
+  grid-template-columns: 232px minmax(0, 1fr) 360px;
   grid-template-rows: auto auto auto minmax(0, 1fr);
   gap: 16px;
   padding: 18px;
+}
+
+.login-shell {
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: #eef2f6;
+}
+
+.login-panel {
+  width: min(420px, 100%);
+  display: grid;
+  gap: 18px;
+  padding: 24px;
+  background: #ffffff;
+  border: 1px solid #d8dee6;
+  border-radius: 8px;
+  box-shadow: 0 18px 60px rgba(31, 41, 55, 0.12);
+}
+
+.brand-large {
+  padding-bottom: 14px;
+  border-bottom: 1px solid #e2e7ee;
+}
+
+.login-form {
+  display: grid;
+  gap: 12px;
+}
+
+.login-form label {
+  display: grid;
+  gap: 6px;
+  color: #405064;
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.login-hint {
+  display: grid;
+  gap: 4px;
+  padding: 12px;
+  border-radius: 6px;
+  background: #f3f6f9;
+  color: #435164;
+  font-size: 13px;
+}
+
+.side-menu {
+  grid-column: 1;
+  grid-row: 1 / -1;
+  min-height: calc(100vh - 36px);
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  padding: 14px;
+  background: #1f2b37;
+  color: #ffffff;
+}
+
+.side-menu .brand {
+  min-height: 54px;
+}
+
+.side-menu .brand span {
+  color: #aeb9c6;
+}
+
+.side-menu nav {
+  display: grid;
+  gap: 6px;
+}
+
+.side-menu nav button,
+.logout-button {
+  min-height: 40px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 10px;
+  border-radius: 6px;
+  background: transparent;
+  color: #d9e2ec;
+  text-align: left;
+  font-weight: 650;
+}
+
+.side-menu nav button.active,
+.side-menu nav button:hover,
+.logout-button:hover {
+  background: #176b5c;
+  color: #ffffff;
+}
+
+.logout-button {
+  margin-top: auto;
+  width: 100%;
 }
 
 .topbar,
@@ -40,7 +138,7 @@ textarea {
 }
 
 .topbar {
-  grid-column: 1 / -1;
+  grid-column: 2 / -1;
   min-height: 64px;
   display: flex;
   align-items: center;
@@ -49,6 +147,7 @@ textarea {
 }
 
 .brand,
+.user-chip,
 .topbar-actions,
 .project-meta,
 .toolbar,
@@ -63,6 +162,16 @@ textarea {
 .brand strong {
   display: block;
   line-height: 1.1;
+}
+
+.user-chip strong {
+  display: block;
+  line-height: 1.2;
+}
+
+.user-chip span {
+  color: #667385;
+  font-size: 12px;
 }
 
 .brand span,
@@ -127,7 +236,7 @@ button {
 }
 
 .notice {
-  grid-column: 1 / -1;
+  grid-column: 2 / -1;
   padding: 10px 12px;
   border: 1px solid #f0c36c;
   background: #fff6dc;
@@ -135,7 +244,7 @@ button {
 }
 
 .project-strip {
-  grid-column: 1 / -1;
+  grid-column: 2 / -1;
   padding: 16px;
   display: flex;
   align-items: center;
@@ -195,7 +304,7 @@ h3 {
 }
 
 .metrics-grid {
-  grid-column: 1 / -1;
+  grid-column: 2 / -1;
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 12px;
@@ -217,7 +326,7 @@ h3 {
 }
 
 .workbench {
-  grid-column: 1;
+  grid-column: 2;
   min-width: 0;
   background: #ffffff;
   border: 1px solid #d8dee6;
@@ -413,7 +522,7 @@ h3 {
 }
 
 .detail-panel {
-  grid-column: 2;
+  grid-column: 3;
   grid-row: 4;
   padding: 16px;
   display: flex;
@@ -519,8 +628,26 @@ h3 {
     grid-template-columns: 1fr;
   }
 
+  .side-menu,
+  .topbar,
+  .notice,
+  .project-strip,
+  .metrics-grid,
+  .workbench,
   .detail-panel {
     grid-column: 1;
+  }
+
+  .side-menu {
+    min-height: auto;
+    grid-row: auto;
+  }
+
+  .side-menu nav {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+
+  .detail-panel {
     grid-row: auto;
   }
 }
@@ -533,9 +660,14 @@ h3 {
 
   .topbar,
   .project-strip,
-  .toolbar {
+  .toolbar,
+  .side-menu {
     align-items: stretch;
     flex-direction: column;
+  }
+
+  .side-menu nav {
+    grid-template-columns: 1fr 1fr;
   }
 
   .topbar-actions,

@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use App\Config\Database;
+use App\Controllers\AuthController;
 use App\Controllers\DashboardController;
 use App\Controllers\DocumentController;
 use App\Controllers\HealthController;
@@ -12,6 +13,7 @@ use App\Http\Response;
 use App\Http\Router;
 use App\Repositories\DocumentRepository;
 use App\Repositories\ProjectRepository;
+use App\Repositories\UserRepository;
 use App\Repositories\WbsRepository;
 use App\Storage\StorageManager;
 
@@ -30,9 +32,12 @@ $pdo = Database::connection();
 $projects = new ProjectRepository($pdo);
 $wbs = new WbsRepository($pdo);
 $documents = new DocumentRepository($pdo);
+$users = new UserRepository($pdo);
 
 $router = new Router('/api');
 $router->get('/health', [new HealthController($pdo), 'show']);
+$router->post('/auth/login', [new AuthController($users), 'login']);
+$router->get('/auth/me', [new AuthController($users), 'me']);
 $router->get('/projects', [new ProjectController($projects), 'index']);
 $router->get('/projects/{id}', [new ProjectController($projects), 'show']);
 $router->get('/projects/{id}/dashboard', [new DashboardController($projects, $wbs, $documents), 'show']);

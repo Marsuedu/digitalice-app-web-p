@@ -50,6 +50,19 @@ Credenciales demo:
 - Password demo: `Admin123!`
 - MinIO console: `projectdocs` / `projectdocs_secret`
 
+Datos demo incluidos:
+
+- `PRJ-INF-001` Construcción Centro Logístico Norte.
+- `PRJ-ENE-002` Subestación Solar Pampa 60kV.
+
+Ambos proyectos tienen fases de inicio, planificación, diseño/ingeniería, ejecución, revisión documental y cierre/transferencia, además de tareas, subtareas, hitos, dependencias, documentos, versiones y comentarios.
+
+Para recargar los datos demo en una base local ya inicializada:
+
+```bash
+docker compose exec -T mysql sh -lc 'mysql --default-character-set=utf8mb4 -u"$MYSQL_USER" -p"$MYSQL_PASSWORD" "$MYSQL_DATABASE"' < db/seed_demo.sql
+```
+
 El archivo `docker-compose.yml` usa `.env.example` para funcionar sin pasos manuales. Para un entorno real, crear `.env` a partir de `.env.example` y reemplazar secretos.
 
 ## Foco S3

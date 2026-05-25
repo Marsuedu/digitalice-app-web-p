@@ -1,6 +1,20 @@
 import { useEffect, useMemo, useState } from 'react';
-import { CalendarDays, ChevronDown, ChevronRight, FileUp, FolderKanban, RefreshCw, Search, UploadCloud } from 'lucide-react';
-import { api, Dashboard, DocumentItem, Project, WbsDependency, WbsItem } from './lib/api';
+import {
+  CalendarDays,
+  ChevronDown,
+  ChevronRight,
+  FileText,
+  FileUp,
+  FolderKanban,
+  LayoutDashboard,
+  LogOut,
+  MessageSquareText,
+  RefreshCw,
+  Search,
+  ShieldCheck,
+  UploadCloud,
+} from 'lucide-react';
+import { api, Dashboard, DocumentItem, Project, User, WbsDependency, WbsItem } from './lib/api';
 
 const statusLabel: Record<string, string> = {
   draft: 'Borrador',
@@ -17,6 +31,18 @@ const statusLabel: Record<string, string> = {
 type LoadState = 'idle' | 'loading' | 'ready' | 'error';
 
 export function App() {
+  const [currentUser, setCurrentUser] = useState<User | null>(() => {
+    const raw = localStorage.getItem('projectdocs_user');
+    try {
+      return raw ? JSON.parse(raw) as User : null;
+    } catch {
+      localStorage.removeItem('projectdocs_user');
+      localStorage.removeItem('projectdocs_token');
+      return null;
+    }
+  });
+  const [loginEmail, setLoginEmail] = useState('admin@example.com');
+  const [loginPassword, setLoginPassword] = useState('Admin123!');
   const [projects, setProjects] = useState<Project[]>([]);
   const [selectedProjectId, setSelectedProjectId] = useState<number | null>(null);
   const [dashboard, setDashboard] = useState<Dashboard | null>(null);
@@ -32,6 +58,30 @@ export function App() {
   const [message, setMessage] = useState<string | null>(null);
 
   const selectedProject = projects.find((project) => project.id === selectedProjectId) ?? null;
+
+  async function handleLogin(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setMessage(null);
+    try {
+      const response = await api.login(loginEmail, loginPassword);
+      localStorage.setItem('projectdocs_token', response.data.token);
+      localStorage.setItem('projectdocs_user', JSON.stringify(response.data.user));
+      setCurrentUser(response.data.user);
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'No se pudo iniciar sesión.');
+    }
+  }
+
+  function handleLogout() {
+    localStorage.removeItem('projectdocs_token');
+    localStorage.removeItem('projectdocs_user');
+    setCurrentUser(null);
+    setProjects([]);
+    setSelectedProjectId(null);
+    setDashboard(null);
+    setWbs([]);
+    setDocuments([]);
+  }
 
   async function loadInitial() {
     setState('loading');
@@ -63,8 +113,10 @@ export function App() {
   }
 
   useEffect(() => {
-    loadInitial();
-  }, []);
+    if (currentUser) {
+      loadInitial();
+    }
+  }, [currentUser]);
 
   useEffect(() => {
     if (selectedProjectId) {
@@ -135,14 +187,69 @@ export function App() {
     }
   }
 
+  if (!currentUser) {
+    return (
+      <main className="login-shell">
+        <section className="login-panel">
+          <div className="brand brand-large">
+            <FolderKanban size={26} />
+            <div>
+              <strong>Project Docs</strong>
+              <span>Seguimiento, Gantt y documentos</span>
+            </div>
+          </div>
+          {message && <div className="notice">{message}</div>}
+          <form className="login-form" onSubmit={handleLogin}>
+            <label>
+              Correo
+              <input value={loginEmail} onChange={(event) => setLoginEmail(event.target.value)} type="email" autoComplete="email" />
+            </label>
+            <label>
+              Contraseña
+              <input value={loginPassword} onChange={(event) => setLoginPassword(event.target.value)} type="password" autoComplete="current-password" />
+            </label>
+            <button type="submit" className="primary-button">
+              <ShieldCheck size={17} />
+              Ingresar
+            </button>
+          </form>
+          <div className="login-hint">
+            <strong>Demo</strong>
+            <span>admin@example.com / Admin123!</span>
+          </div>
+        </section>
+      </main>
+    );
+  }
+
   return (
     <main className="app-shell">
-      <header className="topbar">
+      <aside className="side-menu">
         <div className="brand">
           <FolderKanban size={22} />
           <div>
             <strong>Project Docs</strong>
-            <span>Seguimiento, Gantt y documentos</span>
+            <span>{currentUser.organization_name ?? 'Demo'}</span>
+          </div>
+        </div>
+        <nav>
+          <button className="active" type="button"><LayoutDashboard size={17} /> Dashboard</button>
+          <button type="button"><FolderKanban size={17} /> Gantt WBS</button>
+          <button type="button"><FileText size={17} /> Documentos</button>
+          <button type="button"><MessageSquareText size={17} /> Comentarios</button>
+          <button type="button"><ShieldCheck size={17} /> Seguridad</button>
+        </nav>
+        <button className="logout-button" type="button" onClick={handleLogout}>
+          <LogOut size={17} />
+          Salir
+        </button>
+      </aside>
+
+      <header className="topbar">
+        <div className="user-chip">
+          <div>
+            <strong>{currentUser.name}</strong>
+            <span>{currentUser.email}</span>
           </div>
         </div>
 
