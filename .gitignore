@@ -1,0 +1,14 @@
+.DS_Store
+.env
+.env.*
+!.env.example
+
+backend/vendor/
+backend/storage/uploads/*
+!backend/storage/uploads/.gitkeep
+
+frontend/node_modules/
+frontend/dist/
+
+docker/mysql/
+docker/minio/

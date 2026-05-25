@@ -20,3 +20,36 @@ INSERT INTO permissions (code, description) VALUES
 ('comments.write','Crear comentarios'),
 ('admin.users','Administrar usuarios'),
 ('admin.settings','Administrar configuración');
+
+INSERT INTO role_permissions (role_id, permission_id)
+SELECT r.id, p.id
+FROM roles r
+JOIN permissions p
+WHERE r.name = 'admin_global';
+
+INSERT INTO role_permissions (role_id, permission_id)
+SELECT r.id, p.id
+FROM roles r
+JOIN permissions p ON p.code IN (
+    'projects.read','projects.write','wbs.read','wbs.write','wbs.progress',
+    'documents.read','documents.upload','documents.review','comments.read','comments.write'
+)
+WHERE r.name IN ('admin_project','project_manager');
+
+INSERT INTO role_permissions (role_id, permission_id)
+SELECT r.id, p.id
+FROM roles r
+JOIN permissions p ON p.code IN ('projects.read','wbs.read','wbs.progress','documents.read','documents.upload','comments.read','comments.write')
+WHERE r.name = 'activity_owner';
+
+INSERT INTO role_permissions (role_id, permission_id)
+SELECT r.id, p.id
+FROM roles r
+JOIN permissions p ON p.code IN ('projects.read','wbs.read','documents.read','documents.review','comments.read','comments.write')
+WHERE r.name = 'document_reviewer';
+
+INSERT INTO role_permissions (role_id, permission_id)
+SELECT r.id, p.id
+FROM roles r
+JOIN permissions p ON p.code IN ('projects.read','wbs.read','documents.read','comments.read')
+WHERE r.name IN ('viewer','external_client');

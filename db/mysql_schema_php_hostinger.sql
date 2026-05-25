@@ -18,10 +18,23 @@ CREATE TABLE users (
     password_hash VARCHAR(255) NOT NULL,
     phone VARCHAR(50) NULL,
     status ENUM('active','inactive','blocked') NOT NULL DEFAULT 'active',
+    email_verified_at TIMESTAMP NULL,
     last_login_at TIMESTAMP NULL,
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP NULL DEFAULT NULL ON UPDATE CURRENT_TIMESTAMP,
     CONSTRAINT fk_users_org FOREIGN KEY (organization_id) REFERENCES organizations(id) ON DELETE SET NULL
+) ENGINE=InnoDB;
+
+CREATE TABLE password_reset_tokens (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    user_id BIGINT NOT NULL,
+    token_hash VARCHAR(255) NOT NULL,
+    expires_at TIMESTAMP NOT NULL,
+    used_at TIMESTAMP NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT fk_password_reset_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    INDEX idx_password_reset_token (token_hash),
+    INDEX idx_password_reset_expires (expires_at)
 ) ENGINE=InnoDB;
 
 CREATE TABLE roles (
@@ -142,10 +155,21 @@ CREATE TABLE storage_accounts (
     id BIGINT AUTO_INCREMENT PRIMARY KEY,
     provider ENUM('local','sharepoint','onedrive','s3') NOT NULL,
     name VARCHAR(160) NOT NULL,
+    bucket_name VARCHAR(255) NULL,
+    region VARCHAR(80) NULL,
+    endpoint_url VARCHAR(500) NULL,
+    public_endpoint_url VARCHAR(500) NULL,
+    base_prefix VARCHAR(255) NULL,
+    use_path_style_endpoint BOOLEAN NOT NULL DEFAULT FALSE,
+    credential_reference VARCHAR(255) NULL,
+    encryption_mode ENUM('none','sse_s3','sse_kms') NOT NULL DEFAULT 'none',
+    kms_key_id VARCHAR(255) NULL,
     config_json JSON NULL,
     is_default BOOLEAN NOT NULL DEFAULT FALSE,
     status ENUM('active','inactive') NOT NULL DEFAULT 'active',
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP NULL DEFAULT NULL ON UPDATE CURRENT_TIMESTAMP,
+    INDEX idx_storage_provider_status (provider, status)
 ) ENGINE=InnoDB;
 
 CREATE TABLE documents (
@@ -164,10 +188,13 @@ CREATE TABLE documents (
     web_url VARCHAR(1000) NULL,
     mime_type VARCHAR(150) NULL,
     file_size_bytes BIGINT NULL,
+    checksum_sha256 VARCHAR(128) NULL,
     current_version_number INT NOT NULL DEFAULT 1,
+    approved_version_id BIGINT NULL,
     owner_user_id BIGINT NULL,
     due_date DATE NULL,
     visibility ENUM('private','project','organization','public_link') NOT NULL DEFAULT 'project',
+    tags JSON NULL,
     is_deleted BOOLEAN NOT NULL DEFAULT FALSE,
     created_by BIGINT NULL,
     updated_by BIGINT NULL,
@@ -177,8 +204,10 @@ CREATE TABLE documents (
     CONSTRAINT fk_docs_storage FOREIGN KEY (storage_account_id) REFERENCES storage_accounts(id) ON DELETE SET NULL,
     CONSTRAINT fk_docs_owner FOREIGN KEY (owner_user_id) REFERENCES users(id) ON DELETE SET NULL,
     INDEX idx_doc_project (project_id),
+    INDEX idx_doc_code (document_code),
     INDEX idx_doc_status (status),
-    INDEX idx_doc_provider (storage_provider)
+    INDEX idx_doc_provider (storage_provider),
+    INDEX idx_doc_due_date (due_date)
 ) ENGINE=InnoDB;
 
 CREATE TABLE document_versions (
@@ -194,6 +223,7 @@ CREATE TABLE document_versions (
     mime_type VARCHAR(150) NULL,
     file_size_bytes BIGINT NULL,
     checksum_sha256 VARCHAR(128) NULL,
+    etag VARCHAR(255) NULL,
     change_comment TEXT NULL,
     uploaded_by BIGINT NULL,
     uploaded_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -201,6 +231,9 @@ CREATE TABLE document_versions (
     UNIQUE KEY uk_doc_version (document_id, version_number),
     INDEX idx_docver_document (document_id)
 ) ENGINE=InnoDB;
+
+ALTER TABLE documents
+    ADD CONSTRAINT fk_docs_approved_version FOREIGN KEY (approved_version_id) REFERENCES document_versions(id) ON DELETE SET NULL;
 
 CREATE TABLE document_links (
     id BIGINT AUTO_INCREMENT PRIMARY KEY,
@@ -215,9 +248,26 @@ CREATE TABLE document_links (
     CONSTRAINT fk_doclink_project FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
     CONSTRAINT fk_doclink_document FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE,
     CONSTRAINT fk_doclink_wbs FOREIGN KEY (wbs_item_id) REFERENCES wbs_items(id) ON DELETE CASCADE,
+    UNIQUE KEY uk_doclink_scope (document_id, wbs_item_id, link_type),
     INDEX idx_doclink_project (project_id),
     INDEX idx_doclink_document (document_id),
     INDEX idx_doclink_wbs (wbs_item_id)
+) ENGINE=InnoDB;
+
+CREATE TABLE document_review_logs (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    document_id BIGINT NOT NULL,
+    document_version_id BIGINT NULL,
+    reviewer_user_id BIGINT NULL,
+    previous_status VARCHAR(50) NULL,
+    new_status ENUM('in_review','observed','approved','rejected') NOT NULL,
+    review_comment TEXT NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT fk_docreview_document FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE,
+    CONSTRAINT fk_docreview_version FOREIGN KEY (document_version_id) REFERENCES document_versions(id) ON DELETE SET NULL,
+    CONSTRAINT fk_docreview_user FOREIGN KEY (reviewer_user_id) REFERENCES users(id) ON DELETE SET NULL,
+    INDEX idx_docreview_document (document_id),
+    INDEX idx_docreview_status (new_status)
 ) ENGINE=InnoDB;
 
 CREATE TABLE comments (
@@ -237,6 +287,24 @@ CREATE TABLE comments (
     INDEX idx_comment_project (project_id),
     INDEX idx_comment_entity (entity_type, entity_id),
     INDEX idx_comment_status (status)
+) ENGINE=InnoDB;
+
+CREATE TABLE comment_attachments (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    comment_id BIGINT NOT NULL,
+    storage_provider ENUM('local','sharepoint','onedrive','s3') NOT NULL DEFAULT 'local',
+    storage_container VARCHAR(255) NULL,
+    storage_path VARCHAR(1000) NULL,
+    external_file_id VARCHAR(500) NULL,
+    web_url VARCHAR(1000) NULL,
+    mime_type VARCHAR(150) NULL,
+    file_size_bytes BIGINT NULL,
+    checksum_sha256 VARCHAR(128) NULL,
+    uploaded_by BIGINT NULL,
+    uploaded_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT fk_comment_attachment_comment FOREIGN KEY (comment_id) REFERENCES comments(id) ON DELETE CASCADE,
+    CONSTRAINT fk_comment_attachment_user FOREIGN KEY (uploaded_by) REFERENCES users(id) ON DELETE SET NULL,
+    INDEX idx_comment_attachment_comment (comment_id)
 ) ENGINE=InnoDB;
 
 CREATE TABLE wbs_progress_logs (
