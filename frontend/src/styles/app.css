@@ -656,6 +656,8 @@ button {
 .notice {
   grid-column: 3 / -1;
   grid-row: 2;
+  position: relative;
+  z-index: 140;
   display: flex;
   align-items: center;
   justify-content: space-between;
