@@ -17,6 +17,7 @@ CREATE TABLE users (
     email VARCHAR(190) NOT NULL UNIQUE,
     password_hash VARCHAR(255) NOT NULL,
     phone VARCHAR(50) NULL,
+    avatar_url VARCHAR(255) NULL,
     status ENUM('active','inactive','blocked') NOT NULL DEFAULT 'active',
     email_verified_at TIMESTAMP NULL,
     last_login_at TIMESTAMP NULL,
@@ -56,6 +57,19 @@ CREATE TABLE role_permissions (
     PRIMARY KEY (role_id, permission_id),
     CONSTRAINT fk_rp_role FOREIGN KEY (role_id) REFERENCES roles(id) ON DELETE CASCADE,
     CONSTRAINT fk_rp_permission FOREIGN KEY (permission_id) REFERENCES permissions(id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+CREATE TABLE global_user_roles (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    user_id BIGINT NOT NULL,
+    role_id BIGINT NOT NULL,
+    status ENUM('active','inactive') NOT NULL DEFAULT 'active',
+    created_by BIGINT NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE KEY uk_global_user_role (user_id, role_id),
+    CONSTRAINT fk_gur_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    CONSTRAINT fk_gur_role FOREIGN KEY (role_id) REFERENCES roles(id) ON DELETE RESTRICT,
+    CONSTRAINT fk_gur_created_by FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
 ) ENGINE=InnoDB;
 
 CREATE TABLE projects (
@@ -115,7 +129,7 @@ CREATE TABLE wbs_items (
     duration_days INT NULL,
     progress_percent DECIMAL(5,2) NOT NULL DEFAULT 0.00,
     weight DECIMAL(10,4) NOT NULL DEFAULT 1.0000,
-    status ENUM('not_started','in_progress','in_review','observed','completed','delayed','cancelled') NOT NULL DEFAULT 'not_started',
+    status ENUM('not_started','in_progress','in_review','observed','completed','delayed','reprogrammed','cancelled') NOT NULL DEFAULT 'not_started',
     risk_status ENUM('green','amber','red') NOT NULL DEFAULT 'green',
     priority ENUM('low','medium','high','critical') NOT NULL DEFAULT 'medium',
     sort_order INT NOT NULL DEFAULT 0,

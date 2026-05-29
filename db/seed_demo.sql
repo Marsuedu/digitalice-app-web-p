@@ -11,6 +11,7 @@ TRUNCATE TABLE wbs_progress_logs;
 TRUNCATE TABLE wbs_dependencies;
 TRUNCATE TABLE wbs_items;
 TRUNCATE TABLE project_members;
+TRUNCATE TABLE global_user_roles;
 TRUNCATE TABLE projects;
 TRUNCATE TABLE password_reset_tokens;
 TRUNCATE TABLE users;
@@ -29,12 +30,12 @@ SET @demo_password = '$2y$12$xndzwURecHyVuyi3V8ZCkeyB7rSHgdi7yQISiCOsZTGeKMrZ5le
 
 INSERT INTO users (organization_id, name, email, password_hash, status, email_verified_at) VALUES
 (@org_infra, 'Admin Demo', 'admin@example.com', @demo_password, 'active', CURRENT_TIMESTAMP),
-(@org_infra, 'Jefa de Proyecto Infra', 'pm.infra@example.com', @demo_password, 'active', CURRENT_TIMESTAMP),
-(@org_infra, 'Responsable Civil', 'civil@example.com', @demo_password, 'active', CURRENT_TIMESTAMP),
-(@org_infra, 'Revisora Documental', 'revisor@example.com', @demo_password, 'active', CURRENT_TIMESTAMP),
-(@org_energy, 'Jefe de Proyecto Energía', 'pm.energia@example.com', @demo_password, 'active', CURRENT_TIMESTAMP),
-(@org_energy, 'Responsable Eléctrico', 'electrico@example.com', @demo_password, 'active', CURRENT_TIMESTAMP),
-(@org_energy, 'Cliente Externo', 'cliente@example.com', @demo_password, 'active', CURRENT_TIMESTAMP);
+(@org_infra, 'Lucía Torres', 'pm.infra@example.com', @demo_password, 'active', CURRENT_TIMESTAMP),
+(@org_infra, 'Mateo Vargas', 'civil@example.com', @demo_password, 'active', CURRENT_TIMESTAMP),
+(@org_infra, 'Camila Rojas', 'revisor@example.com', @demo_password, 'active', CURRENT_TIMESTAMP),
+(@org_energy, 'Diego Mendoza', 'pm.energia@example.com', @demo_password, 'active', CURRENT_TIMESTAMP),
+(@org_energy, 'Valeria Castillo', 'electrico@example.com', @demo_password, 'active', CURRENT_TIMESTAMP),
+(@org_energy, 'Sofía Herrera', 'cliente@example.com', @demo_password, 'active', CURRENT_TIMESTAMP);
 
 SELECT id INTO @admin_id FROM users WHERE email = 'admin@example.com';
 SELECT id INTO @pm_infra_id FROM users WHERE email = 'pm.infra@example.com';
@@ -43,6 +44,9 @@ SELECT id INTO @reviewer_id FROM users WHERE email = 'revisor@example.com';
 SELECT id INTO @pm_energy_id FROM users WHERE email = 'pm.energia@example.com';
 SELECT id INTO @electrical_id FROM users WHERE email = 'electrico@example.com';
 SELECT id INTO @client_id FROM users WHERE email = 'cliente@example.com';
+
+INSERT INTO global_user_roles (user_id, role_id, created_by)
+SELECT @admin_id, id, @admin_id FROM roles WHERE name = 'admin_global';
 
 INSERT INTO storage_accounts (
     provider, name, bucket_name, region, endpoint_url, public_endpoint_url,
@@ -226,3 +230,15 @@ INSERT INTO wbs_progress_logs (project_id, wbs_item_id, previous_progress_percen
 SELECT project_id, id, GREATEST(progress_percent - 15, 0), progress_percent, 'in_progress', status, 'Carga demo de avance histórico.', owner_user_id
 FROM wbs_items
 WHERE progress_percent > 0;
+
+UPDATE wbs_items
+SET baseline_start_date = COALESCE(baseline_start_date, start_date),
+    baseline_end_date = COALESCE(baseline_end_date, end_date);
+
+UPDATE wbs_items
+SET baseline_end_date = DATE_SUB(end_date, INTERVAL 8 DAY)
+WHERE wbs_code IN ('3.1.1', '5.2') AND project_id = @project_infra;
+
+UPDATE wbs_items
+SET baseline_end_date = DATE_SUB(end_date, INTERVAL 10 DAY)
+WHERE wbs_code IN ('3.1', '3.1.1') AND project_id = @project_energy;

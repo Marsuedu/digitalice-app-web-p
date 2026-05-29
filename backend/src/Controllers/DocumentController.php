@@ -4,16 +4,23 @@ declare(strict_types=1);
 
 namespace App\Controllers;
 
+use App\Config\Config;
 use App\Http\Request;
 use App\Http\Response;
 use App\Repositories\DocumentRepository;
+use App\Repositories\UserRepository;
 use App\Storage\StorageProviderInterface;
 
 final class DocumentController
 {
+    private const DEFAULT_MAX_UPLOAD_BYTES = 104857600;
+    private const DEFAULT_ALLOWED_EXTENSIONS = ['pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx'];
+    private const VALID_STATUSES = ['in_review', 'observed', 'approved', 'rejected'];
+
     public function __construct(
         private readonly DocumentRepository $documents,
         private readonly StorageProviderInterface $storage,
+        private readonly UserRepository $users,
     ) {
     }
 
@@ -27,11 +34,45 @@ final class DocumentController
         Response::json(['data' => $this->documents->byWbs((int) $params['wbsId'])]);
     }
 
+    public function open(array $params): void
+    {
+        $document = $this->documents->find((int) $params['id']);
+        if (!$document) {
+            Response::error('document_not_found', 'Documento no encontrado.', 404);
+        }
+
+        $url = (string) ($document['web_url'] ?? '');
+        if ($url === '') {
+            Response::error('document_unavailable', 'El documento no tiene una URL disponible.', 404);
+        }
+
+        header('Location: ' . $url, true, 302);
+        exit;
+    }
+
     public function upload(): void
     {
         $file = Request::file('file');
-        if (!$file || ($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) {
+        $uploadError = $file['error'] ?? UPLOAD_ERR_NO_FILE;
+        if (!$file || $uploadError !== UPLOAD_ERR_OK) {
+            if (in_array($uploadError, [UPLOAD_ERR_INI_SIZE, UPLOAD_ERR_FORM_SIZE], true)) {
+                Response::error('file_too_large', 'El archivo supera el tamaño máximo permitido de ' . $this->formatBytes($this->maxUploadBytes()) . '.', 413);
+            }
             Response::error('file_required', 'Debes adjuntar un archivo válido.', 422);
+        }
+
+        $allowedExtensions = $this->allowedExtensions();
+        $extension = strtolower(pathinfo((string) ($file['name'] ?? ''), PATHINFO_EXTENSION));
+        if ($extension === '' || !in_array($extension, $allowedExtensions, true)) {
+            Response::error(
+                'file_type_not_allowed',
+                'Formato no permitido. Usa: ' . strtoupper(implode(', ', $allowedExtensions)) . '.',
+                422,
+            );
+        }
+
+        if ((int) ($file['size'] ?? 0) > $this->maxUploadBytes()) {
+            Response::error('file_too_large', 'El archivo supera el tamaño máximo permitido de ' . $this->formatBytes($this->maxUploadBytes()) . '.', 413);
         }
 
         $projectId = (int) Request::input('project_id');
@@ -40,7 +81,15 @@ final class DocumentController
             Response::error('invalid_payload', 'project_id y title son obligatorios.', 422);
         }
 
-        $mimeType = $file['type'] ?: 'application/octet-stream';
+        $userId = Request::bearerUserId();
+        if (!$userId) {
+            Response::error('unauthorized', 'Sesión no encontrada.', 401);
+        }
+        if (!$this->users->hasProjectPermission($userId, $projectId, 'documents.upload')) {
+            Response::error('forbidden', 'No tienes permiso para cargar documentos en este proyecto.', 403);
+        }
+
+        $mimeType = $this->detectMimeType($file);
         $safeName = preg_replace('/[^a-zA-Z0-9._-]+/', '-', (string) $file['name']);
         $prefix = trim((string) Request::input('storage_prefix', 'projects/' . $projectId), '/');
         $objectKey = $prefix . '/' . date('Y/m') . '/' . bin2hex(random_bytes(8)) . '-' . $safeName;
@@ -51,17 +100,98 @@ final class DocumentController
             'wbs_item_id' => Request::input('wbs_item_id'),
             'link_type' => Request::input('link_type', 'task'),
             'title' => $title,
-            'document_code' => Request::input('document_code'),
             'document_type' => Request::input('document_type'),
             'description' => Request::input('description'),
             'owner_user_id' => Request::input('owner_user_id'),
-            'due_date' => Request::input('due_date'),
             'visibility' => Request::input('visibility', 'project'),
             'version_label' => Request::input('version_label', 'v1'),
             'change_comment' => Request::input('change_comment'),
-            'created_by' => Request::input('created_by'),
+            'created_by' => $userId,
         ], $storedFile);
 
         Response::json(['data' => $document], 201);
+    }
+
+    public function update(array $params): void
+    {
+        $id = (int) $params['id'];
+        $document = $this->documents->find($id);
+        if (!$document) {
+            Response::error('document_not_found', 'Documento no encontrado.', 404);
+        }
+
+        $userId = Request::bearerUserId();
+        if (!$userId) {
+            Response::error('unauthorized', 'Sesión no encontrada.', 401);
+        }
+        if (!$this->users->hasProjectPermission($userId, (int) $document['project_id'], 'documents.review')) {
+            Response::error('forbidden', 'No tienes permiso para editar el documento.', 403);
+        }
+
+        $status = (string) Request::input('status', $document['status']);
+        if (!in_array($status, self::VALID_STATUSES, true)) {
+            Response::error('invalid_status', 'Estado documental inválido.', 422);
+        }
+
+        $updated = $this->documents->update($id, [
+            'title' => Request::input('title', $document['title']),
+            'document_type' => Request::input('document_type', $document['document_type'] ?? null),
+            'description' => Request::input('description', $document['description'] ?? null),
+            'status' => $status,
+            'owner_user_id' => Request::input('owner_user_id', $document['owner_user_id'] ?? null),
+            'visibility' => Request::input('visibility', $document['visibility'] ?? 'project'),
+        ], $userId);
+
+        Response::json(['data' => $updated]);
+    }
+
+    private function allowedExtensions(): array
+    {
+        $configured = (string) Config::get('DOCUMENT_ALLOWED_EXTENSIONS', '');
+        if ($configured === '') {
+            return self::DEFAULT_ALLOWED_EXTENSIONS;
+        }
+
+        $extensions = array_values(array_filter(array_map(
+            static fn (string $extension): string => strtolower(trim($extension, " .\t\n\r\0\x0B")),
+            explode(',', $configured),
+        )));
+
+        return $extensions === [] ? self::DEFAULT_ALLOWED_EXTENSIONS : $extensions;
+    }
+
+    private function maxUploadBytes(): int
+    {
+        return max(1, (int) Config::get('DOCUMENT_MAX_UPLOAD_BYTES', self::DEFAULT_MAX_UPLOAD_BYTES));
+    }
+
+    private function detectMimeType(array $file): string
+    {
+        $tmpName = (string) ($file['tmp_name'] ?? '');
+        if ($tmpName !== '' && is_file($tmpName)) {
+            $finfo = finfo_open(FILEINFO_MIME_TYPE);
+            $detected = $finfo ? finfo_file($finfo, $tmpName) : false;
+            if ($finfo) {
+                finfo_close($finfo);
+            }
+            if (is_string($detected) && $detected !== '') {
+                return $detected;
+            }
+        }
+
+        return (string) ($file['type'] ?: 'application/octet-stream');
+    }
+
+    private function formatBytes(int $bytes): string
+    {
+        if ($bytes >= 1024 * 1024) {
+            return rtrim(rtrim(number_format($bytes / 1024 / 1024, 1, '.', ''), '0'), '.') . ' MB';
+        }
+
+        if ($bytes >= 1024) {
+            return rtrim(rtrim(number_format($bytes / 1024, 1, '.', ''), '0'), '.') . ' KB';
+        }
+
+        return $bytes . ' B';
     }
 }

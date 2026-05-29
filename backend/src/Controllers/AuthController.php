@@ -7,10 +7,11 @@ namespace App\Controllers;
 use App\Http\Request;
 use App\Http\Response;
 use App\Repositories\UserRepository;
+use App\Services\Mailer;
 
 final class AuthController
 {
-    public function __construct(private readonly UserRepository $users)
+    public function __construct(private readonly UserRepository $users, private readonly ?Mailer $mailer = null)
     {
     }
 
@@ -38,20 +39,126 @@ final class AuthController
 
     public function me(): void
     {
-        $authorization = $_SERVER['HTTP_AUTHORIZATION'] ?? '';
-        if (!str_starts_with($authorization, 'Bearer ')) {
-            Response::error('unauthorized', 'Sesión no encontrada.', 401);
-        }
-
-        $payload = json_decode(base64_decode(substr($authorization, 7), true) ?: '', true);
-        $userId = (int) ($payload['user_id'] ?? 0);
+        $userId = Request::bearerUserId() ?? 0;
         $user = $userId > 0 ? $this->users->find($userId) : null;
 
         if (!$user) {
             Response::error('unauthorized', 'Sesión inválida.', 401);
         }
 
-        Response::json(['data' => ['user' => $user]]);
+        Response::json(['data' => ['user' => $this->publicUser($user)]]);
+    }
+
+    public function users(): void
+    {
+        $userId = Request::bearerUserId() ?? 0;
+        if ($userId <= 0 || !$this->users->find($userId)) {
+            Response::error('unauthorized', 'Sesión inválida.', 401);
+        }
+
+        Response::json([
+            'data' => array_map(fn (array $user) => $this->publicUser($user), $this->users->active()),
+        ]);
+    }
+
+    public function uploadAvatar(): void
+    {
+        $userId = Request::bearerUserId() ?? 0;
+        if ($userId <= 0 || !$this->users->find($userId)) {
+            Response::error('unauthorized', 'Sesión inválida.', 401);
+        }
+
+        $file = Request::file('avatar');
+        if (!$file || (int) ($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) {
+            Response::error('invalid_file', 'Selecciona una imagen válida.', 422);
+        }
+
+        $tmpName = (string) ($file['tmp_name'] ?? '');
+        $mimeType = mime_content_type($tmpName) ?: '';
+        $extension = match ($mimeType) {
+            'image/jpeg' => 'jpg',
+            'image/png' => 'png',
+            'image/webp' => 'webp',
+            default => '',
+        };
+
+        if ($extension === '' || (int) ($file['size'] ?? 0) > 2 * 1024 * 1024) {
+            Response::error('invalid_file', 'Sube una imagen JPG, PNG o WEBP de hasta 2 MB.', 422);
+        }
+
+        $directory = dirname(__DIR__, 2) . '/storage/uploads/avatars';
+        if (!is_dir($directory)) {
+            mkdir($directory, 0775, true);
+        }
+
+        $fileName = 'user-' . $userId . '-' . time() . '.' . $extension;
+        $target = $directory . '/' . $fileName;
+        if (!move_uploaded_file($tmpName, $target)) {
+            Response::error('upload_failed', 'No se pudo guardar la foto.', 500);
+        }
+
+        $user = $this->users->setAvatarUrl($userId, '/storage/uploads/avatars/' . $fileName);
+        Response::json(['data' => ['user' => $this->publicUser($user ?? [])]]);
+    }
+
+    public function updateProfile(): void
+    {
+        $userId = Request::bearerUserId() ?? 0;
+        if ($userId <= 0 || !$this->users->find($userId)) {
+            Response::error('unauthorized', 'Sesión inválida.', 401);
+        }
+
+        $name = trim((string) Request::input('name'));
+        $email = strtolower(trim((string) Request::input('email')));
+        $phone = trim((string) Request::input('phone', ''));
+
+        if ($name === '' || $email === '' || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+            Response::error('invalid_profile', 'Ingresa un nombre y correo válidos.', 422);
+        }
+
+        if ($this->users->emailBelongsToOtherUser($email, $userId)) {
+            Response::error('email_taken', 'Ese correo ya está en uso por otro usuario.', 422);
+        }
+
+        $user = $this->users->updateProfile($userId, [
+            'name' => $name,
+            'email' => $email,
+            'phone' => $phone,
+        ]);
+
+        $this->notify($email, 'Tus datos fueron actualizados', "Hola {$name},\n\nTus datos de perfil fueron actualizados correctamente.\n\nSi no realizaste este cambio, contacta al administrador.");
+
+        Response::json(['data' => ['user' => $this->publicUser($user ?? [])]]);
+    }
+
+    public function updatePassword(): void
+    {
+        $userId = Request::bearerUserId() ?? 0;
+        $user = $userId > 0 ? $this->users->findWithPassword($userId) : null;
+        if (!$user) {
+            Response::error('unauthorized', 'Sesión inválida.', 401);
+        }
+
+        $currentPassword = (string) Request::input('current_password', '');
+        $password = (string) Request::input('password', '');
+        $passwordConfirmation = (string) Request::input('password_confirmation', '');
+
+        if (!password_verify($currentPassword, (string) $user['password_hash'])) {
+            Response::error('invalid_password', 'La contraseña actual no es correcta.', 422);
+        }
+
+        if ($password !== $passwordConfirmation) {
+            Response::error('invalid_password_confirmation', 'La confirmación de contraseña no coincide.', 422);
+        }
+
+        if (!$this->isStrongPassword($password)) {
+            Response::error('weak_password', 'La contraseña debe tener mínimo 8 caracteres, una mayúscula, un número y un carácter especial.', 422);
+        }
+
+        $this->users->updatePassword($userId, $password);
+        $this->notify((string) $user['email'], 'Tu contraseña fue actualizada', "Hola {$user['name']},\n\nTu contraseña fue actualizada correctamente.\n\nSi no realizaste este cambio, contacta al administrador.");
+
+        Response::json(['data' => ['password_changed' => true]]);
     }
 
     private function makeToken(int $userId): string
@@ -62,13 +169,29 @@ final class AuthController
         ], JSON_THROW_ON_ERROR));
     }
 
+    private function isStrongPassword(string $password): bool
+    {
+        return strlen($password) >= 8
+            && preg_match('/[A-Z]/', $password) === 1
+            && preg_match('/[0-9]/', $password) === 1
+            && preg_match('/[^A-Za-z0-9]/', $password) === 1;
+    }
+
+    private function notify(string $email, string $subject, string $body): void
+    {
+        $this->mailer?->send($email, $subject, $body);
+    }
+
     private function publicUser(array $user): array
     {
         return [
             'id' => (int) $user['id'],
             'name' => $user['name'],
             'email' => $user['email'],
+            'phone' => $user['phone'] ?? null,
             'organization_name' => $user['organization_name'] ?? null,
+            'avatar_url' => $user['avatar_url'] ?? null,
+            'is_global_admin' => $this->users->isGlobalAdmin((int) $user['id']),
         ];
     }
 }

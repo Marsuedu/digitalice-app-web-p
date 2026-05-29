@@ -8,6 +8,8 @@ use PDO;
 
 final class WbsRepository
 {
+    private static bool $statusEnumChecked = false;
+
     public function __construct(private readonly PDO $pdo)
     {
     }
@@ -15,7 +17,7 @@ final class WbsRepository
     public function byProject(int $projectId): array
     {
         $statement = $this->pdo->prepare(
-            "SELECT w.*, u.name AS owner_name
+            "SELECT w.*, u.name AS owner_name, u.avatar_url AS owner_avatar_url
              FROM wbs_items w
              LEFT JOIN users u ON u.id = w.owner_user_id
              WHERE w.project_id = :project_id AND w.is_deleted = FALSE
@@ -39,6 +41,272 @@ final class WbsRepository
         return $statement->fetchAll();
     }
 
+    public function create(int $projectId, array $data): array
+    {
+        $this->ensureStatusEnum();
+        $previousProjectEnd = $this->projectEndDate($projectId);
+        $startDate = $this->nullable($data['start_date'] ?? null);
+        $endDate = $this->nullable($data['end_date'] ?? null);
+        $baselineStartDate = $this->nullable($data['baseline_start_date'] ?? null) ?? $startDate;
+        $baselineEndDate = $this->nullable($data['baseline_end_date'] ?? null) ?? $endDate;
+        $itemType = $data['item_type'] ?? 'task';
+        $parentId = $this->nullableInt($data['parent_id'] ?? null);
+        $dependencyCreated = false;
+
+        $statement = $this->pdo->prepare(
+            "INSERT INTO wbs_items (
+                project_id, parent_id, item_type, wbs_code, title, description, owner_user_id,
+                start_date, end_date, baseline_start_date, baseline_end_date, duration_days,
+                progress_percent, weight, status, risk_status, priority, sort_order,
+                acceptance_criteria, created_by
+             ) VALUES (
+                :project_id, :parent_id, :item_type, :wbs_code, :title, :description, :owner_user_id,
+                :start_date, :end_date, :baseline_start_date, :baseline_end_date, :duration_days,
+                :progress_percent, :weight, :status, :risk_status, :priority, :sort_order,
+                :acceptance_criteria, :created_by
+             )",
+        );
+        $statement->execute([
+            'project_id' => $projectId,
+            'parent_id' => $parentId,
+            'item_type' => $itemType,
+            'wbs_code' => $this->nullable($data['wbs_code'] ?? null),
+            'title' => $data['title'],
+            'description' => $this->nullable($data['description'] ?? null),
+            'owner_user_id' => $this->nullableInt($data['owner_user_id'] ?? null),
+            'start_date' => $startDate,
+            'end_date' => $endDate,
+            'baseline_start_date' => $baselineStartDate,
+            'baseline_end_date' => $baselineEndDate,
+            'duration_days' => $this->nullableInt($data['duration_days'] ?? null),
+            'progress_percent' => $this->clampPercent($data['progress_percent'] ?? 0),
+            'weight' => $this->nullableFloat($data['weight'] ?? 1) ?? 1,
+            'status' => $data['status'] ?? 'not_started',
+            'risk_status' => $data['risk_status'] ?? 'green',
+            'priority' => $data['priority'] ?? 'medium',
+            'sort_order' => $this->nullableInt($data['sort_order'] ?? 999) ?? 999,
+            'acceptance_criteria' => $this->nullable($data['acceptance_criteria'] ?? null),
+            'created_by' => $this->nullableInt($data['created_by'] ?? null),
+        ]);
+
+        $itemId = (int) $this->pdo->lastInsertId();
+        $dependencyCreated = $this->createDependencies(
+            $projectId,
+            $itemId,
+            $data['dependencies'] ?? [],
+            $this->nullableInt($data['created_by'] ?? null),
+        ) > 0;
+        $createdItem = $this->find($itemId) ?? [];
+        $this->insertCreationAuditLog($createdItem, $this->nullableInt($data['created_by'] ?? null));
+        $this->recalculateAncestors($parentId);
+        $this->recalculateProjectDates($projectId);
+        $newProjectEnd = $this->projectEndDate($projectId);
+
+        return [
+            'item' => $this->find($itemId) ?? [],
+            'schedule_changed' => $previousProjectEnd !== $newProjectEnd,
+            'dependency_created' => $dependencyCreated,
+        ];
+    }
+
+    public function belongsToProject(int $itemId, int $projectId): bool
+    {
+        $statement = $this->pdo->prepare(
+            "SELECT COUNT(*)
+             FROM wbs_items
+             WHERE id = :id AND project_id = :project_id AND is_deleted = FALSE",
+        );
+        $statement->execute([
+            'id' => $itemId,
+            'project_id' => $projectId,
+        ]);
+
+        return (int) $statement->fetchColumn() > 0;
+    }
+
+    public function belongsToSameProject(int $firstItemId, int $secondItemId): bool
+    {
+        $statement = $this->pdo->prepare(
+            "SELECT COUNT(*) AS total_items, COUNT(DISTINCT project_id) AS total_projects
+             FROM wbs_items
+             WHERE id IN (:first_id, :second_id) AND is_deleted = FALSE",
+        );
+        $statement->execute([
+            'first_id' => $firstItemId,
+            'second_id' => $secondItemId,
+        ]);
+
+        $result = $statement->fetch();
+
+        return (int) ($result['total_items'] ?? 0) === 2 && (int) ($result['total_projects'] ?? 0) === 1;
+    }
+
+    public function updateStatus(int $id, string $status, ?int $userId = null): ?array
+    {
+        $current = $this->find($id);
+        if (!$current) {
+            return null;
+        }
+
+        return $this->update($id, [
+            'status' => $status,
+            'progress_percent' => match ($status) {
+                'completed' => 100,
+                'not_started' => 0,
+                default => $current['progress_percent'] ?? 0,
+            },
+        ], $userId, null)['item'] ?? null;
+    }
+
+    public function update(int $id, array $data, int $userId, ?string $comment = null): array
+    {
+        $this->ensureStatusEnum();
+        $current = $this->find($id);
+        if (!$current) {
+            return ['item' => null, 'schedule_changed' => false];
+        }
+
+        $projectId = (int) $current['project_id'];
+        $previousProjectEnd = $this->projectEndDate($projectId);
+        $startDate = $this->nullable($data['start_date'] ?? $current['start_date'] ?? null);
+        $endDate = $this->nullable($data['end_date'] ?? $current['end_date'] ?? null);
+        $baselineStartDate = array_key_exists('baseline_start_date', $data)
+            ? ($this->nullable($data['baseline_start_date']) ?? $startDate)
+            : $startDate;
+        $baselineEndDate = array_key_exists('baseline_end_date', $data)
+            ? ($this->nullable($data['baseline_end_date']) ?? $endDate)
+            : $endDate;
+        $previousProgress = (float) ($current['progress_percent'] ?? 0);
+        $newProgress = $this->clampPercent($data['progress_percent'] ?? $previousProgress);
+        $nextItemType = $data['item_type'] ?? $current['item_type'];
+        $nextParentId = array_key_exists('parent_id', $data)
+            ? $this->nullableInt($data['parent_id'])
+            : $this->nullableInt($current['parent_id'] ?? null);
+
+        $next = [
+            'item_type' => $nextItemType,
+            'parent_id' => $nextParentId,
+            'wbs_code' => $this->nullable($data['wbs_code'] ?? $current['wbs_code'] ?? null),
+            'title' => $data['title'] ?? $current['title'],
+            'description' => $this->nullable($data['description'] ?? $current['description'] ?? null),
+            'owner_user_id' => $this->nullableInt($data['owner_user_id'] ?? $current['owner_user_id'] ?? null),
+            'start_date' => $startDate,
+            'end_date' => $endDate,
+            'baseline_start_date' => $baselineStartDate,
+            'baseline_end_date' => $baselineEndDate,
+            'progress_percent' => $newProgress,
+            'status' => $data['status'] ?? $current['status'],
+            'risk_status' => $data['risk_status'] ?? $current['risk_status'],
+            'priority' => $data['priority'] ?? $current['priority'],
+            'acceptance_criteria' => $this->nullable($data['acceptance_criteria'] ?? $current['acceptance_criteria'] ?? null),
+        ];
+
+        $statement = $this->pdo->prepare(
+            "UPDATE wbs_items
+             SET item_type = :item_type,
+                 parent_id = :parent_id,
+                 wbs_code = :wbs_code,
+                 title = :title,
+                 description = :description,
+                 owner_user_id = :owner_user_id,
+                 start_date = :start_date,
+                 end_date = :end_date,
+                 baseline_start_date = :baseline_start_date,
+                 baseline_end_date = :baseline_end_date,
+                 progress_percent = :progress_percent,
+                 status = :status,
+                 risk_status = :risk_status,
+                 priority = :priority,
+                 acceptance_criteria = :acceptance_criteria,
+                 updated_by = :updated_by
+             WHERE id = :id AND is_deleted = FALSE",
+        );
+        $statement->execute([
+            'id' => $id,
+            'updated_by' => $userId,
+            ...$next,
+        ]);
+
+        $this->insertProgressLog($current, $next, $userId, $comment);
+        $this->insertAuditLog($current, $next, $userId);
+        if ($comment !== null && trim($comment) !== '') {
+            $this->insertComment($current, $comment, $userId);
+        }
+        if (array_key_exists('dependencies', $data) && is_array($data['dependencies'])) {
+            $this->replaceDependencies($projectId, $id, $data['dependencies'], $userId);
+        }
+
+        $this->recalculateAncestors($this->nullableInt($current['parent_id'] ?? null));
+        $this->recalculateProjectDates($projectId);
+        $newProjectEnd = $this->projectEndDate($projectId);
+
+        return [
+            'item' => $this->find($id),
+            'schedule_changed' => $previousProjectEnd !== $newProjectEnd,
+        ];
+    }
+
+    public function history(int $id): array
+    {
+        $statement = $this->pdo->prepare(
+            "(SELECT
+                'comment' AS event_type,
+                c.comment_text AS message,
+                NULL AS old_values,
+                NULL AS new_values,
+                c.created_at,
+                u.name AS user_name
+             FROM comments c
+             LEFT JOIN users u ON u.id = c.created_by
+             WHERE c.entity_type = 'wbs_item' AND c.entity_id = :comment_id)
+             UNION ALL
+             (SELECT
+                'history' AS event_type,
+                a.action AS message,
+                a.old_values,
+                a.new_values,
+                a.created_at,
+                u.name AS user_name
+             FROM audit_logs a
+             LEFT JOIN users u ON u.id = a.user_id
+             WHERE a.entity_type = 'wbs_item' AND a.entity_id = :audit_id)
+             ORDER BY created_at DESC
+             LIMIT 80",
+        );
+        $statement->execute([
+            'comment_id' => $id,
+            'audit_id' => $id,
+        ]);
+
+        return $statement->fetchAll();
+    }
+
+    public function addComment(int $id, string $comment, int $userId): ?array
+    {
+        $current = $this->find($id);
+        if (!$current || trim($comment) === '') {
+            return null;
+        }
+
+        $this->insertComment($current, $comment, $userId);
+
+        return $current;
+    }
+
+    public function find(int $id): ?array
+    {
+        $statement = $this->pdo->prepare(
+            "SELECT w.*, u.name AS owner_name, u.avatar_url AS owner_avatar_url
+             FROM wbs_items w
+             LEFT JOIN users u ON u.id = w.owner_user_id
+             WHERE w.id = :id AND w.is_deleted = FALSE",
+        );
+        $statement->execute(['id' => $id]);
+        $item = $statement->fetch();
+
+        return $item ?: null;
+    }
+
     public function stats(int $projectId): array
     {
         $statement = $this->pdo->prepare(
@@ -50,5 +318,313 @@ final class WbsRepository
         $statement->execute(['project_id' => $projectId]);
 
         return $statement->fetchAll();
+    }
+
+    private function replaceDependencies(int $projectId, int $successorId, array $dependencies, ?int $userId): int
+    {
+        $statement = $this->pdo->prepare(
+            "DELETE FROM wbs_dependencies
+             WHERE project_id = :project_id AND successor_item_id = :successor_item_id",
+        );
+        $statement->execute([
+            'project_id' => $projectId,
+            'successor_item_id' => $successorId,
+        ]);
+
+        return $this->createDependencies($projectId, $successorId, $dependencies, $userId);
+    }
+
+    private function createDependencies(
+        int $projectId,
+        int $successorId,
+        array $dependencies,
+        ?int $userId,
+    ): int
+    {
+        $created = 0;
+        $statement = $this->pdo->prepare(
+            "INSERT INTO wbs_dependencies (
+                project_id, predecessor_item_id, successor_item_id, dependency_type, lag_days, created_by
+             ) VALUES (
+                :project_id, :predecessor_item_id, :successor_item_id, :dependency_type, :lag_days, :created_by
+             )
+             ON DUPLICATE KEY UPDATE lag_days = VALUES(lag_days)",
+        );
+
+        foreach ($dependencies as $dependency) {
+            if (!is_array($dependency)) {
+                continue;
+            }
+            $predecessorId = $this->nullableInt($dependency['predecessor_item_id'] ?? null);
+            if ($predecessorId === null || $predecessorId === $successorId) {
+                continue;
+            }
+            $statement->execute([
+                'project_id' => $projectId,
+                'predecessor_item_id' => $predecessorId,
+                'successor_item_id' => $successorId,
+                'dependency_type' => $dependency['dependency_type'] ?? 'FS',
+                'lag_days' => $this->nullableInt($dependency['lag_days'] ?? 0) ?? 0,
+                'created_by' => $userId,
+            ]);
+            $created++;
+        }
+
+        return $created;
+    }
+
+    private function insertProgressLog(array $current, array $next, int $userId, ?string $comment): void
+    {
+        $statement = $this->pdo->prepare(
+            "INSERT INTO wbs_progress_logs (
+                project_id, wbs_item_id, previous_progress_percent, new_progress_percent,
+                previous_status, new_status, comment, created_by
+             ) VALUES (
+                :project_id, :wbs_item_id, :previous_progress_percent, :new_progress_percent,
+                :previous_status, :new_status, :comment, :created_by
+             )",
+        );
+        $statement->execute([
+            'project_id' => $current['project_id'],
+            'wbs_item_id' => $current['id'],
+            'previous_progress_percent' => $current['progress_percent'] ?? null,
+            'new_progress_percent' => $next['progress_percent'],
+            'previous_status' => $current['status'] ?? null,
+            'new_status' => $next['status'],
+            'comment' => $this->nullable($comment),
+            'created_by' => $userId,
+        ]);
+    }
+
+    private function insertAuditLog(array $current, array $next, int $userId): void
+    {
+        $oldValues = [];
+        $newValues = [];
+        foreach ($next as $key => $value) {
+            $old = $current[$key] ?? null;
+            if ((string) $old === (string) $value) {
+                continue;
+            }
+            $oldValues[$key] = $old;
+            $newValues[$key] = $value;
+        }
+
+        if ($newValues === []) {
+            return;
+        }
+
+        $statement = $this->pdo->prepare(
+            "INSERT INTO audit_logs (
+                user_id, project_id, entity_type, entity_id, action, old_values, new_values, ip_address, user_agent
+             ) VALUES (
+                :user_id, :project_id, 'wbs_item', :entity_id, 'Actualización WBS',
+                :old_values, :new_values, :ip_address, :user_agent
+             )",
+        );
+        $statement->execute([
+            'user_id' => $userId,
+            'project_id' => $current['project_id'],
+            'entity_id' => $current['id'],
+            'old_values' => json_encode($oldValues, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE),
+            'new_values' => json_encode($newValues, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE),
+            'ip_address' => $_SERVER['REMOTE_ADDR'] ?? null,
+            'user_agent' => $_SERVER['HTTP_USER_AGENT'] ?? null,
+        ]);
+    }
+
+    private function insertCreationAuditLog(array $item, ?int $userId): void
+    {
+        if (!$item) {
+            return;
+        }
+
+        $statement = $this->pdo->prepare(
+            "INSERT INTO audit_logs (
+                user_id, project_id, entity_type, entity_id, action, old_values, new_values, ip_address, user_agent
+             ) VALUES (
+                :user_id, :project_id, 'wbs_item', :entity_id, 'Creación WBS',
+                NULL, :new_values, :ip_address, :user_agent
+             )",
+        );
+        $statement->execute([
+            'user_id' => $userId,
+            'project_id' => $item['project_id'],
+            'entity_id' => $item['id'],
+            'new_values' => json_encode([
+                'wbs_code' => $item['wbs_code'] ?? null,
+                'title' => $item['title'] ?? null,
+                'item_type' => $item['item_type'] ?? null,
+                'status' => $item['status'] ?? null,
+            ], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE),
+            'ip_address' => $_SERVER['REMOTE_ADDR'] ?? null,
+            'user_agent' => $_SERVER['HTTP_USER_AGENT'] ?? null,
+        ]);
+    }
+
+    private function insertComment(array $current, string $comment, int $userId): void
+    {
+        $statement = $this->pdo->prepare(
+            "INSERT INTO comments (project_id, entity_type, entity_id, comment_text, status, created_by)
+             VALUES (:project_id, 'wbs_item', :entity_id, :comment_text, 'open', :created_by)",
+        );
+        $statement->execute([
+            'project_id' => $current['project_id'],
+            'entity_id' => $current['id'],
+            'comment_text' => trim($comment),
+            'created_by' => $userId,
+        ]);
+    }
+
+    private function recalculateAncestors(?int $parentId): void
+    {
+        while ($parentId !== null) {
+            $summary = $this->childrenSummary($parentId);
+            if (!$summary || (int) $summary['children_count'] === 0) {
+                return;
+            }
+
+            $statement = $this->pdo->prepare(
+                "UPDATE wbs_items
+                 SET start_date = :start_date,
+                     end_date = :end_date,
+                     baseline_start_date = :baseline_start_date,
+                     baseline_end_date = :baseline_end_date,
+                     progress_percent = :progress_percent
+                 WHERE id = :id AND is_deleted = FALSE",
+            );
+            $statement->execute([
+                'id' => $parentId,
+                'start_date' => $summary['start_date'],
+                'end_date' => $summary['end_date'],
+                'baseline_start_date' => $summary['baseline_start_date'],
+                'baseline_end_date' => $summary['baseline_end_date'],
+                'progress_percent' => $summary['progress_percent'] ?? 0,
+            ]);
+
+            $parent = $this->find($parentId);
+            $parentId = $parent ? $this->nullableInt($parent['parent_id'] ?? null) : null;
+        }
+    }
+
+    private function childrenSummary(int $parentId): ?array
+    {
+        $statement = $this->pdo->prepare(
+            "SELECT
+                COUNT(*) AS children_count,
+                MIN(start_date) AS start_date,
+                MAX(end_date) AS end_date,
+                MIN(baseline_start_date) AS baseline_start_date,
+                MAX(baseline_end_date) AS baseline_end_date,
+                AVG(progress_percent) AS progress_percent
+             FROM wbs_items
+             WHERE parent_id = :parent_id AND is_deleted = FALSE",
+        );
+        $statement->execute(['parent_id' => $parentId]);
+        $summary = $statement->fetch();
+
+        return $summary ?: null;
+    }
+
+    private function recalculateProjectDates(int $projectId): void
+    {
+        $statement = $this->pdo->prepare(
+            "SELECT
+                MIN(start_date) AS start_date,
+                MAX(end_date) AS end_date,
+                MIN(baseline_start_date) AS baseline_start_date,
+                MAX(baseline_end_date) AS baseline_end_date,
+                AVG(progress_percent) AS progress_percent
+             FROM wbs_items
+             WHERE project_id = :project_id AND is_deleted = FALSE",
+        );
+        $statement->execute(['project_id' => $projectId]);
+        $summary = $statement->fetch();
+        if (!$summary) {
+            return;
+        }
+
+        $statement = $this->pdo->prepare(
+            "UPDATE projects
+             SET start_date = :start_date,
+                 end_date = :end_date,
+                 baseline_start_date = :baseline_start_date,
+                 baseline_end_date = :baseline_end_date,
+                 progress_percent = :progress_percent
+             WHERE id = :project_id AND is_deleted = FALSE",
+        );
+        $statement->execute([
+            'project_id' => $projectId,
+            'start_date' => $summary['start_date'],
+            'end_date' => $summary['end_date'],
+            'baseline_start_date' => $summary['baseline_start_date'],
+            'baseline_end_date' => $summary['baseline_end_date'],
+            'progress_percent' => $summary['progress_percent'] ?? 0,
+        ]);
+    }
+
+    private function projectEndDate(int $projectId): ?string
+    {
+        $statement = $this->pdo->prepare("SELECT end_date FROM projects WHERE id = :id AND is_deleted = FALSE");
+        $statement->execute(['id' => $projectId]);
+        $value = $statement->fetchColumn();
+
+        return $value === false ? null : (string) $value;
+    }
+
+    private function nullable(mixed $value): mixed
+    {
+        return $value === '' ? null : $value;
+    }
+
+    private function nullableInt(mixed $value): ?int
+    {
+        if ($value === null || $value === '') {
+            return null;
+        }
+
+        return (int) $value;
+    }
+
+    private function nullableFloat(mixed $value): ?float
+    {
+        if ($value === null || $value === '') {
+            return null;
+        }
+
+        return (float) $value;
+    }
+
+    private function clampPercent(mixed $value): float
+    {
+        return min(100, max(0, (float) ($this->nullableFloat($value) ?? 0)));
+    }
+
+    private function ensureStatusEnum(): void
+    {
+        if (self::$statusEnumChecked) {
+            return;
+        }
+
+        $statement = $this->pdo->query("SHOW COLUMNS FROM wbs_items LIKE 'status'");
+        $column = $statement ? $statement->fetch() : false;
+        $type = is_array($column) ? (string) ($column['Type'] ?? '') : '';
+
+        if ($type !== '' && strpos($type, "'reprogrammed'") === false) {
+            $this->pdo->exec(
+                "ALTER TABLE wbs_items
+                 MODIFY status ENUM(
+                    'not_started',
+                    'in_progress',
+                    'in_review',
+                    'observed',
+                    'completed',
+                    'delayed',
+                    'reprogrammed',
+                    'cancelled'
+                 ) NOT NULL DEFAULT 'not_started'",
+            );
+        }
+
+        self::$statusEnumChecked = true;
     }
 }

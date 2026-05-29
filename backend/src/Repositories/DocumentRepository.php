@@ -16,9 +16,14 @@ final class DocumentRepository
     public function byProject(int $projectId): array
     {
         $statement = $this->pdo->prepare(
-            "SELECT d.*, u.name AS owner_name
+            "SELECT d.*, u.name AS owner_name, cu.name AS created_by_name, uu.name AS updated_by_name,
+                    dl.wbs_item_id, dl.link_type, w.wbs_code, w.title AS wbs_title
              FROM documents d
              LEFT JOIN users u ON u.id = d.owner_user_id
+             LEFT JOIN users cu ON cu.id = d.created_by
+             LEFT JOIN users uu ON uu.id = d.updated_by
+             LEFT JOIN document_links dl ON dl.document_id = d.id
+             LEFT JOIN wbs_items w ON w.id = dl.wbs_item_id
              WHERE d.project_id = :project_id AND d.is_deleted = FALSE
              ORDER BY d.updated_at DESC, d.created_at DESC",
         );
@@ -30,9 +35,11 @@ final class DocumentRepository
     public function byWbs(int $wbsId): array
     {
         $statement = $this->pdo->prepare(
-            "SELECT d.*, dl.wbs_item_id, dl.link_type
+            "SELECT d.*, cu.name AS created_by_name, uu.name AS updated_by_name, dl.wbs_item_id, dl.link_type
              FROM document_links dl
              INNER JOIN documents d ON d.id = dl.document_id
+             LEFT JOIN users cu ON cu.id = d.created_by
+             LEFT JOIN users uu ON uu.id = d.updated_by
              WHERE dl.wbs_item_id = :wbs_id AND d.is_deleted = FALSE
              ORDER BY d.updated_at DESC, d.created_at DESC",
         );
@@ -44,6 +51,7 @@ final class DocumentRepository
     public function createWithVersion(array $data, StoredFile $storedFile): array
     {
         $this->pdo->beginTransaction();
+        $documentCode = $this->nextDocumentCode((int) $data['project_id']);
 
         $statement = $this->pdo->prepare(
             "INSERT INTO documents (
@@ -61,7 +69,7 @@ final class DocumentRepository
         $statement->execute([
             'project_id' => $data['project_id'],
             'title' => $data['title'],
-            'document_code' => $data['document_code'] ?? null,
+            'document_code' => $documentCode,
             'document_type' => $data['document_type'] ?? null,
             'description' => $data['description'] ?? null,
             'storage_provider' => $storedFile->provider,
@@ -80,6 +88,19 @@ final class DocumentRepository
         ]);
 
         $documentId = (int) $this->pdo->lastInsertId();
+        $this->insertAuditLog(
+            (int) $data['project_id'],
+            $documentId,
+            'Documento cargado',
+            null,
+            [
+                'title' => $data['title'],
+                'document_code' => $documentCode,
+                'status' => 'uploaded',
+                'storage_provider' => $storedFile->provider,
+            ],
+            $data['created_by'] ?? null,
+        );
 
         $statement = $this->pdo->prepare(
             "INSERT INTO document_versions (
@@ -125,6 +146,28 @@ final class DocumentRepository
                 'requirement_status' => $data['requirement_status'] ?? 'deliverable',
                 'created_by' => $data['created_by'] ?? null,
             ]);
+
+            $statement = $this->pdo->prepare(
+                "INSERT INTO audit_logs (
+                    user_id, project_id, entity_type, entity_id, action, old_values, new_values, ip_address, user_agent
+                 ) VALUES (
+                    :user_id, :project_id, 'wbs_item', :entity_id, 'Documento cargado',
+                    NULL, :new_values, :ip_address, :user_agent
+                 )",
+            );
+            $statement->execute([
+                'user_id' => $data['created_by'] ?? null,
+                'project_id' => $data['project_id'],
+                'entity_id' => $data['wbs_item_id'],
+                'new_values' => json_encode([
+                    'document_id' => $documentId,
+                    'document_code' => $documentCode,
+                    'title' => $data['title'],
+                    'storage_provider' => $storedFile->provider,
+                ], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE),
+                'ip_address' => $_SERVER['REMOTE_ADDR'] ?? null,
+                'user_agent' => $_SERVER['HTTP_USER_AGENT'] ?? null,
+            ]);
         }
 
         $this->pdo->commit();
@@ -132,11 +175,160 @@ final class DocumentRepository
         return $this->find($documentId);
     }
 
+    public function update(int $id, array $data, int $userId): array
+    {
+        $current = $this->find($id);
+        if (!$current) {
+            return [];
+        }
+
+        $next = [
+            'title' => $data['title'] ?? $current['title'],
+            'document_code' => $current['document_code'],
+            'document_type' => $data['document_type'] ?? $current['document_type'],
+            'description' => $data['description'] ?? $current['description'],
+            'status' => $data['status'] ?? $current['status'],
+            'owner_user_id' => $data['owner_user_id'] ?? $current['owner_user_id'],
+            'due_date' => $current['due_date'],
+            'visibility' => $data['visibility'] ?? $current['visibility'],
+        ];
+
+        $statement = $this->pdo->prepare(
+            "UPDATE documents
+             SET title = :title,
+                 document_code = :document_code,
+                 document_type = :document_type,
+                 description = :description,
+                 status = :status,
+                 owner_user_id = :owner_user_id,
+                 due_date = :due_date,
+                 visibility = :visibility,
+                 updated_by = :updated_by
+             WHERE id = :id AND is_deleted = FALSE",
+        );
+        $statement->execute([
+            'id' => $id,
+            'updated_by' => $userId,
+            ...$next,
+        ]);
+
+        $oldValues = [];
+        $newValues = [];
+        foreach ($next as $key => $value) {
+            if ((string) ($current[$key] ?? '') === (string) ($value ?? '')) {
+                continue;
+            }
+            $oldValues[$key] = $current[$key] ?? null;
+            $newValues[$key] = $value;
+        }
+
+        if ($newValues !== []) {
+            $this->insertAuditLog((int) $current['project_id'], $id, 'Documento actualizado', $oldValues, $newValues, $userId);
+            foreach ($this->linkedWbsIds($id) as $wbsId) {
+                $this->insertWbsDocumentAudit((int) $current['project_id'], $wbsId, 'Documento actualizado', $newValues, $userId);
+            }
+        }
+
+        return $this->find($id);
+    }
+
     public function find(int $id): array
     {
-        $statement = $this->pdo->prepare("SELECT * FROM documents WHERE id = :id");
+        $statement = $this->pdo->prepare(
+            "SELECT d.*, cu.name AS created_by_name, uu.name AS updated_by_name
+             FROM documents d
+             LEFT JOIN users cu ON cu.id = d.created_by
+             LEFT JOIN users uu ON uu.id = d.updated_by
+             WHERE d.id = :id",
+        );
         $statement->execute(['id' => $id]);
 
         return $statement->fetch() ?: [];
+    }
+
+    private function insertAuditLog(int $projectId, int $documentId, string $action, ?array $oldValues, array $newValues, ?int $userId): void
+    {
+        $statement = $this->pdo->prepare(
+            "INSERT INTO audit_logs (
+                user_id, project_id, entity_type, entity_id, action, old_values, new_values, ip_address, user_agent
+             ) VALUES (
+                :user_id, :project_id, 'document', :entity_id, :action,
+                :old_values, :new_values, :ip_address, :user_agent
+             )",
+        );
+        $statement->execute([
+            'user_id' => $userId,
+            'project_id' => $projectId,
+            'entity_id' => $documentId,
+            'action' => $action,
+            'old_values' => $oldValues === null ? null : json_encode($oldValues, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE),
+            'new_values' => json_encode($newValues, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE),
+            'ip_address' => $_SERVER['REMOTE_ADDR'] ?? null,
+            'user_agent' => $_SERVER['HTTP_USER_AGENT'] ?? null,
+        ]);
+    }
+
+    private function nextDocumentCode(int $projectId): string
+    {
+        $project = $this->pdo->prepare("SELECT code FROM projects WHERE id = :id LIMIT 1");
+        $project->execute(['id' => $projectId]);
+        $projectCode = strtoupper((string) ($project->fetchColumn() ?: 'PRJ'));
+        $prefix = preg_replace('/[^A-Z0-9]+/', '-', $projectCode) ?: 'PRJ';
+        $prefix = trim($prefix, '-');
+
+        $statement = $this->pdo->prepare(
+            "SELECT document_code
+             FROM documents
+             WHERE project_id = :project_id
+               AND document_code LIKE :prefix
+             ORDER BY id DESC
+             LIMIT 1
+             FOR UPDATE",
+        );
+        $statement->execute([
+            'project_id' => $projectId,
+            'prefix' => $prefix . '-DOC-%',
+        ]);
+
+        $lastCode = (string) ($statement->fetchColumn() ?: '');
+        $next = 1;
+        if (preg_match('/-DOC-(\d+)$/', $lastCode, $matches)) {
+            $next = ((int) $matches[1]) + 1;
+        }
+
+        return sprintf('%s-DOC-%04d', $prefix, $next);
+    }
+
+    private function linkedWbsIds(int $documentId): array
+    {
+        $statement = $this->pdo->prepare(
+            "SELECT wbs_item_id
+             FROM document_links
+             WHERE document_id = :document_id AND wbs_item_id IS NOT NULL",
+        );
+        $statement->execute(['document_id' => $documentId]);
+
+        return array_map('intval', $statement->fetchAll(PDO::FETCH_COLUMN));
+    }
+
+    private function insertWbsDocumentAudit(int $projectId, int $wbsId, string $action, array $newValues, ?int $userId): void
+    {
+        $statement = $this->pdo->prepare(
+            "INSERT INTO audit_logs (
+                user_id, project_id, entity_type, entity_id, action, old_values, new_values, ip_address, user_agent
+             ) VALUES (
+                :user_id, :project_id, 'wbs_item', :entity_id, :action,
+                NULL, :new_values, :ip_address, :user_agent
+             )",
+        );
+        $statement->execute([
+            'user_id' => $userId,
+            'project_id' => $projectId,
+            'entity_id' => $wbsId,
+            'action' => $action,
+            'new_values' => json_encode($newValues, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE),
+            'ip_address' => $_SERVER['REMOTE_ADDR'] ?? null,
+            'user_agent' => $_SERVER['HTTP_USER_AGENT'] ?? null,
+        ]);
     }
 }

@@ -21,6 +21,24 @@ final class Request
         return $_FILES[$key] ?? null;
     }
 
+    public static function bearerUserId(): ?int
+    {
+        $headers = function_exists('apache_request_headers') ? apache_request_headers() : [];
+        $authorization = $_SERVER['HTTP_AUTHORIZATION']
+            ?? $_SERVER['REDIRECT_HTTP_AUTHORIZATION']
+            ?? $headers['Authorization']
+            ?? $headers['authorization']
+            ?? '';
+        if (!str_starts_with($authorization, 'Bearer ')) {
+            return null;
+        }
+
+        $payload = json_decode(base64_decode(substr($authorization, 7), true) ?: '', true);
+        $userId = (int) ($payload['user_id'] ?? 0);
+
+        return $userId > 0 ? $userId : null;
+    }
+
     private static function jsonBody(): array
     {
         static $body = null;

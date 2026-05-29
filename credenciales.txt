@@ -1,0 +1,15 @@
+Credenciales para probar asignación de proyectos:
+
+admin@example.com
+Contraseña: Admin123!
+
+También todos los usuarios demo usan la misma contraseña:
+
+pm.infra@example.com - Lucía Torres
+civil@example.com - Mateo Vargas
+revisor@example.com - Camila Rojas
+pm.energia@example.com - Diego Mendoza
+electrico@example.com - Valeria Castillo
+cliente@example.com - Sofía Herrera
+
+Para asignar proyectos entra con el admin en http://localhost:5174.

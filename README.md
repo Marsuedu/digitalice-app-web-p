@@ -81,6 +81,11 @@ El storage activo por defecto en local es `STORAGE_PROVIDER=s3`, usando MinIO co
 
 La API ya guarda metadata, ruta del objeto, provider, bucket, checksum SHA-256 y ETag/version metadata en MySQL; el binario no se guarda en base de datos.
 
+## Carga documental
+
+La carga documental acepta por defecto `PDF, DOC, DOCX, XLS, XLSX, PPT, PPTX` y limita cada archivo a `100 MB`.
+Estos valores se pueden ajustar con `DOCUMENT_ALLOWED_EXTENSIONS` y `DOCUMENT_MAX_UPLOAD_BYTES`, pero el servidor PHP también debe permitirlo con `upload_max_filesize` y `post_max_size` por encima del límite.
+
 ## Estructura implementada
 
 - `backend/`: API REST PHP compatible con hosting PHP/Apache.
