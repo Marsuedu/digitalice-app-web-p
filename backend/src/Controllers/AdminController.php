@@ -13,6 +13,7 @@ final class AdminController
 {
     private const VALID_MEMBER_STATUSES = ['active', 'inactive'];
     private const VALID_USER_STATUSES = ['active', 'inactive', 'blocked'];
+    private const VALID_ORGANIZATION_STATUSES = ['active', 'inactive'];
 
     public function __construct(
         private readonly UserRepository $users,
@@ -89,6 +90,58 @@ final class AdminController
         }
 
         Response::json(['data' => $user]);
+    }
+
+    public function createOrganization(): void
+    {
+        $this->requireAdmin();
+
+        $name = trim((string) Request::input('name'));
+        $status = (string) Request::input('status', 'active');
+
+        if ($name === '') {
+            Response::error('invalid_payload', 'Ingresa el nombre de la organización.', 422);
+        }
+
+        if (!in_array($status, self::VALID_ORGANIZATION_STATUSES, true)) {
+            Response::error('invalid_payload', 'Selecciona un estado válido para la organización.', 422);
+        }
+
+        Response::json([
+            'data' => $this->users->createOrganization([
+                'name' => $name,
+                'tax_id' => Request::input('tax_id'),
+                'status' => $status,
+            ]),
+        ], 201);
+    }
+
+    public function updateOrganization(array $params): void
+    {
+        $this->requireAdmin();
+
+        $id = (int) $params['id'];
+        $name = trim((string) Request::input('name'));
+        $status = (string) Request::input('status', 'active');
+
+        if ($id <= 0 || $name === '') {
+            Response::error('invalid_payload', 'Selecciona una organización y nombre válidos.', 422);
+        }
+
+        if (!in_array($status, self::VALID_ORGANIZATION_STATUSES, true)) {
+            Response::error('invalid_payload', 'Selecciona un estado válido para la organización.', 422);
+        }
+
+        $organization = $this->users->updateOrganization($id, [
+            'name' => $name,
+            'tax_id' => Request::input('tax_id'),
+            'status' => $status,
+        ]);
+        if (!$organization) {
+            Response::error('organization_not_found', 'No se encontró la organización.', 404);
+        }
+
+        Response::json(['data' => $organization]);
     }
 
     public function assignProjectRole(): void

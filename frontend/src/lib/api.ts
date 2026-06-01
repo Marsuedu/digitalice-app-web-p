@@ -63,6 +63,16 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(payload),
     }),
+  createOrganization: (payload: CreateOrganizationPayload) =>
+    request<{ data: Organization }>('/admin/organizations', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateOrganization: (id: number, payload: UpdateOrganizationPayload) =>
+    request<{ data: Organization }>(`/admin/organizations/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
   assignProjectRole: (payload: AssignProjectRolePayload) =>
     request<{ data: ProjectMember }>('/admin/project-members', {
       method: 'POST',
@@ -250,6 +260,16 @@ export type CreateUserPayload = {
 
 export type UpdateUserPayload = {
   status: 'active' | 'inactive' | 'blocked';
+};
+
+export type CreateOrganizationPayload = {
+  name: string;
+  tax_id?: string | null;
+  status?: 'active' | 'inactive';
+};
+
+export type UpdateOrganizationPayload = CreateOrganizationPayload & {
+  status: 'active' | 'inactive';
 };
 
 export type UpdateProfilePayload = {

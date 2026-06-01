@@ -48,6 +48,8 @@ $router->get('/users', [$auth, 'users']);
 $router->get('/admin/overview', [new AdminController($users, $projects), 'overview']);
 $router->post('/admin/users', [new AdminController($users, $projects), 'createUser']);
 $router->put('/admin/users/{id}', [new AdminController($users, $projects), 'updateUser']);
+$router->post('/admin/organizations', [new AdminController($users, $projects), 'createOrganization']);
+$router->put('/admin/organizations/{id}', [new AdminController($users, $projects), 'updateOrganization']);
 $router->post('/admin/project-members', [new AdminController($users, $projects), 'assignProjectRole']);
 $router->put('/admin/project-members/{id}', [new AdminController($users, $projects), 'updateProjectMember']);
 $router->get('/projects', [new ProjectController($projects, $users), 'index']);

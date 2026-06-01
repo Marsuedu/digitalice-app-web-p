@@ -208,11 +208,56 @@ final class UserRepository
         $statement = $this->pdo->query(
             "SELECT id, name, tax_id, status
              FROM organizations
-             WHERE status = 'active'
              ORDER BY name",
         );
 
         return $statement->fetchAll();
+    }
+
+    public function createOrganization(array $data): array
+    {
+        $statement = $this->pdo->prepare(
+            "INSERT INTO organizations (name, tax_id, status)
+             VALUES (:name, :tax_id, :status)",
+        );
+        $statement->execute([
+            'name' => $data['name'],
+            'tax_id' => $this->nullable($data['tax_id'] ?? null),
+            'status' => $data['status'] ?? 'active',
+        ]);
+
+        return $this->organization((int) $this->pdo->lastInsertId()) ?? [];
+    }
+
+    public function updateOrganization(int $id, array $data): ?array
+    {
+        $statement = $this->pdo->prepare(
+            "UPDATE organizations
+             SET name = :name, tax_id = :tax_id, status = :status
+             WHERE id = :id",
+        );
+        $statement->execute([
+            'id' => $id,
+            'name' => $data['name'],
+            'tax_id' => $this->nullable($data['tax_id'] ?? null),
+            'status' => $data['status'],
+        ]);
+
+        return $this->organization($id);
+    }
+
+    public function organization(int $id): ?array
+    {
+        $statement = $this->pdo->prepare(
+            "SELECT id, name, tax_id, status
+             FROM organizations
+             WHERE id = :id
+             LIMIT 1",
+        );
+        $statement->execute(['id' => $id]);
+        $organization = $statement->fetch();
+
+        return $organization ?: null;
     }
 
     public function rolesWithPermissions(): array

@@ -39,7 +39,7 @@ import {
   UsersRound,
   X,
 } from 'lucide-react';
-import { api, AdminOverview, CreateProjectPayload, CreateWbsPayload, Dashboard, DocumentItem, documentOpenUrl, Project, ProjectMember, Role, User, WbsDependency, WbsHistoryItem, WbsItem } from './lib/api';
+import { api, AdminOverview, CreateProjectPayload, CreateWbsPayload, Dashboard, DocumentItem, documentOpenUrl, Organization, Project, ProjectMember, Role, User, WbsDependency, WbsHistoryItem, WbsItem } from './lib/api';
 
 const statusLabel: Record<string, string> = {
   draft: 'Borrador',
@@ -142,7 +142,7 @@ export function App() {
   const [activityTab, setActivityTab] = useState<(typeof activityTabs)[number]>('comments');
   const [expanded, setExpanded] = useState<Set<number>>(new Set());
   const [filter, setFilter] = useState('');
-  const [viewMode, setViewMode] = useState<'sheet' | 'gantt' | 'documents'>('sheet');
+  const [viewMode, setViewMode] = useState<'sheet' | 'gantt' | 'progress' | 'documents'>('sheet');
   const [zoom, setZoom] = useState<'day' | 'week' | 'month'>('week');
   const [uploadOpen, setUploadOpen] = useState(false);
   const [uploadFileMeta, setUploadFileMeta] = useState<{ name: string; size: string } | null>(null);
@@ -159,6 +159,9 @@ export function App() {
   const [projectImportFileMeta, setProjectImportFileMeta] = useState<{ name: string; count: number } | null>(null);
   const projectImportInputRef = useRef<HTMLInputElement | null>(null);
   const [rowDependencies, setRowDependencies] = useState<DependencyDraft[]>([emptyDependencyDraft()]);
+  const [rowItemType, setRowItemType] = useState<WbsItem['item_type']>('activity');
+  const [rowParentId, setRowParentId] = useState<string>('');
+  const [rowWbsCode, setRowWbsCode] = useState('');
   const [editDependencies, setEditDependencies] = useState<DependencyDraft[]>([]);
   const [collapsedSections, setCollapsedSections] = useState<Set<string>>(new Set());
   const [state, setState] = useState<LoadState>('idle');
@@ -175,11 +178,17 @@ export function App() {
     if (activityTab === 'comments') return event.event_type === 'comment';
     return event.event_type === activityTab;
   });
+  const generatedRowWbsCode = useMemo(() => generateNextWbsCode(wbs, rowItemType, rowParentId), [wbs, rowItemType, rowParentId]);
 
   useEffect(() => {
     setMessage(null);
     setProfileMenuOpen(false);
   }, [activePage, selectedProjectId, viewMode]);
+
+  useEffect(() => {
+    if (!rowOpen) return;
+    setRowWbsCode(generatedRowWbsCode);
+  }, [generatedRowWbsCode, rowOpen]);
 
   async function handleLogin(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -360,6 +369,12 @@ export function App() {
   }, [activePage, canAdmin]);
 
   useEffect(() => {
+    if (projectOpen && canAdmin && !adminOverview) {
+      loadAdminOverview();
+    }
+  }, [projectOpen, canAdmin, adminOverview]);
+
+  useEffect(() => {
     let ignore = false;
     if (!selectedItem) {
       setActivityDocuments([]);
@@ -453,7 +468,37 @@ export function App() {
     return rows;
   }, [wbs]);
 
-  const timeline = useMemo(() => buildTimeline(visibleItems, selectedProject, zoom), [visibleItems, selectedProject, zoom]);
+  const progressItems = useMemo(() => {
+    const childrenByParent = new Map<number | null, WbsItem[]>();
+    for (const item of wbs) {
+      const key = item.parent_id ?? null;
+      childrenByParent.set(key, [...(childrenByParent.get(key) ?? []), item]);
+    }
+
+    const rows: Array<WbsItem & { level: number; hasChildren: boolean; outlineNumber: string }> = [];
+    const term = filter.trim().toLowerCase();
+    const walk = (parentId: number | null, level: number, prefix: string) => {
+      const children = childrenByParent.get(parentId) ?? [];
+      children.forEach((child, index) => {
+        const hasChildren = (childrenByParent.get(child.id) ?? []).length > 0;
+        const outlineNumber = prefix ? `${prefix}.${index + 1}` : String(index + 1);
+        const matches = `${child.wbs_code ?? ''} ${child.title} ${child.owner_name ?? ''} ${child.status} ${itemTypeLabel(child.item_type)}`
+          .toLowerCase()
+          .includes(term);
+        if (matches || !term) {
+          rows.push({ ...child, level, hasChildren, outlineNumber });
+        }
+        walk(child.id, level + 1, outlineNumber);
+      });
+    };
+    walk(null, 0, '');
+    return rows;
+  }, [wbs, filter]);
+  const timeline = useMemo(() => buildTimeline(progressItems, selectedProject, zoom), [progressItems, selectedProject, zoom]);
+  const progressComparisons = useMemo(() => progressItems.map((item) => ({
+    item,
+    metrics: getProgressComparison(item, wbs),
+  })), [progressItems, wbs]);
 
   const dependencyOptions = useMemo(() => wbs.map((item) => ({
     id: item.id,
@@ -499,6 +544,9 @@ export function App() {
 
   function openCreateRowModal() {
     setRowDependencies([emptyDependencyDraft()]);
+    setRowItemType('activity');
+    setRowParentId('');
+    setRowWbsCode(generateNextWbsCode(wbs, 'activity', ''));
     setRowOpen(true);
   }
 
@@ -827,6 +875,39 @@ export function App() {
     }
   }
 
+  async function handleCreateOrganization(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const formData = new FormData(form);
+
+    try {
+      await api.createOrganization({
+        name: String(formData.get('name') ?? ''),
+        tax_id: optionalString(formData.get('tax_id')) ?? null,
+        status: String(formData.get('status') ?? 'active') as 'active' | 'inactive',
+      });
+      form.reset();
+      await Promise.all([loadAdminOverview(), loadInitial()]);
+      setMessage('Organización creada correctamente.');
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'No se pudo crear la organización.');
+    }
+  }
+
+  async function handleUpdateOrganization(organization: Organization, payload: { name?: string; tax_id?: string | null; status: 'active' | 'inactive' }) {
+    try {
+      await api.updateOrganization(organization.id, {
+        name: payload.name ?? organization.name,
+        tax_id: payload.tax_id ?? organization.tax_id,
+        status: payload.status,
+      });
+      await Promise.all([loadAdminOverview(), loadInitial()]);
+      setMessage('Organización actualizada correctamente.');
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'No se pudo actualizar la organización.');
+    }
+  }
+
   async function handleUpdateProjectMemberRole(member: ProjectMember, roleId: number) {
     try {
       await api.updateProjectMember(member.id, { status: member.status, role_id: roleId });
@@ -844,8 +925,16 @@ export function App() {
     const form = event.currentTarget;
     const formData = new FormData(form);
     const parentValue = String(formData.get('parent_id') ?? '');
-    const parentId = parentValue ? Number(parentValue) : null;
     const itemType = String(formData.get('item_type') ?? 'activity') as WbsItem['item_type'];
+    const parentId = effectiveCreateParentId(wbs, itemType, parentValue);
+    const nextWbsCode = optionalString(formData.get('wbs_code')) ?? generateNextWbsCode(wbs, itemType, parentValue);
+    const startDate = optionalString(formData.get('start_date'));
+    const endDate = optionalString(formData.get('end_date'));
+
+    if (!isDateWithinProject(startDate, selectedProject) || !isDateWithinProject(endDate, selectedProject)) {
+      setMessage('Las fechas de la actividad deben estar dentro del inicio y fin del proyecto.');
+      return;
+    }
 
     try {
       const response = await api.createWbsItem(selectedProjectId, {
@@ -853,11 +942,11 @@ export function App() {
         dependencies: dependencyPayload(rowDependencies),
         item_type: itemType,
         owner_user_id: optionalNumber(formData.get('owner_user_id')),
-        wbs_code: optionalString(formData.get('wbs_code')),
+        wbs_code: nextWbsCode,
         title: String(formData.get('title') ?? ''),
         description: optionalString(formData.get('description')),
-        start_date: optionalString(formData.get('start_date')),
-        end_date: optionalString(formData.get('end_date')),
+        start_date: startDate,
+        end_date: endDate,
         baseline_start_date: optionalString(formData.get('baseline_start_date')),
         baseline_end_date: optionalString(formData.get('baseline_end_date')),
         progress_percent: Number(formData.get('progress_percent') ?? 0),
@@ -968,7 +1057,7 @@ export function App() {
   }
 
   function createTableWorkbook(items: WbsItem[]) {
-    const headers = ['#', 'WBS', 'Tarea', 'Tipo', 'Responsable', 'Estado', 'Inicio', 'Fin', 'Prioridad', 'Avance real', 'Avance estimado', 'Plazo'];
+    const headers = ['#', 'WBS', 'Tarea', 'Tipo', 'Responsable', 'Estado', 'Inicio', 'Fin', 'Prioridad', 'Avance real', 'Avance planificado', 'Plazo'];
     const rows = items.map((item, index) => {
       const progress = getProgressInfo(item);
       return [
@@ -1146,6 +1235,8 @@ export function App() {
           onCreateUser={handleCreateUser}
           onAssignProjectRole={handleAssignProjectRole}
           onUpdateUserStatus={handleUpdateUserStatus}
+          onCreateOrganization={handleCreateOrganization}
+          onUpdateOrganization={handleUpdateOrganization}
           onToggleProjectMember={handleToggleProjectMember}
           onUpdateProjectMemberRole={handleUpdateProjectMemberRole}
         />
@@ -1263,12 +1354,13 @@ export function App() {
         <div className="sheet-toolbar">
           <button type="button" className={viewMode === 'sheet' ? 'active' : ''} onClick={() => setViewMode('sheet')}><Table2 size={16} /> Tabla</button>
           <button type="button" className={viewMode === 'gantt' ? 'active' : ''} onClick={() => setViewMode('gantt')}><CalendarDays size={16} /> Gantt</button>
+          <button type="button" className={viewMode === 'progress' ? 'active' : ''} onClick={() => setViewMode('progress')}><BarChart3 size={16} /> Avance</button>
           <button type="button" className={viewMode === 'documents' ? 'active' : ''} onClick={() => setViewMode('documents')}><FileText size={16} /> Docs</button>
           <div className="search">
             <Search size={16} />
             <input value={filter} onChange={(event) => setFilter(event.target.value)} placeholder="Buscar WBS, responsable o estado" />
           </div>
-          {viewMode === 'gantt' && (
+          {(viewMode === 'gantt' || viewMode === 'progress') && (
             <div className="segmented">
               {(['day', 'week', 'month'] as const).map((option) => (
                 <button key={option} type="button" className={zoom === option ? 'active' : ''} onClick={() => setZoom(option)}>
@@ -1278,7 +1370,7 @@ export function App() {
             </div>
           )}
           <div className="toolbar-actions">
-            {viewMode !== 'documents' && (
+            {(viewMode === 'sheet' || viewMode === 'gantt') && (
               <button type="button" className="primary-button export-button" onClick={exportToExcel}><FileText size={16} /> Exportar Excel</button>
             )}
             {viewMode === 'documents' && (
@@ -1374,6 +1466,135 @@ export function App() {
               </div>
             ))}
             <button type="button" className="sheet-add-row" onClick={openCreateRowModal} disabled={!canEditWbs}><Plus size={16} /> Nueva fila</button>
+          </div>
+        ) : viewMode === 'progress' ? (
+          <div className="progress-view">
+            <div className="progress-head">
+              <div>
+                <h2>Avance real vs planificado</h2>
+                <span>El planificado se calcula por días calendario de la línea base y el real usa el avance registrado.</span>
+              </div>
+              <div className="progress-legend">
+                <span><i className="planned-dot" /> Planificado</span>
+                <span><i className="actual-dot" /> Real</span>
+                <strong>{formatDate(new Date().toISOString())}</strong>
+              </div>
+            </div>
+            <div
+              className="progress-gantt-layout"
+              style={{
+                '--timeline-width': `${timeline.width}px`,
+                '--timeline-column-width': `${timeline.columnWidth}px`,
+                '--columns': timeline.headers.length,
+              } as React.CSSProperties}
+            >
+              <div className="progress-gantt-table">
+                <div className="progress-grid-row progress-gantt-head">
+                  <span>#</span>
+                  <span>WBS</span>
+                  <span>Actividad</span>
+                  <span>Responsable</span>
+                  <span>Real</span>
+                  <span>Plan.</span>
+                  <span>Dif.</span>
+                </div>
+                {progressComparisons.map(({ item, metrics }, index) => {
+                  return (
+                    <button
+                      type="button"
+                      key={item.id}
+                      className={`progress-grid-row progress-activity-row row-${item.item_type} ${selectedItem?.id === item.id ? 'selected' : ''}`}
+                      onClick={() => setSelectedItem(item)}
+                    >
+                      <span className="row-number">{index + 1}</span>
+                      <span className="wbs-cell">{item.wbs_code ?? '-'}</span>
+                      <span className="title-cell" style={{ paddingLeft: item.level * 16 }}>
+                        {item.hasChildren && (
+                          <span
+                            className="tree-toggle"
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              toggleExpanded(item.id);
+                            }}
+                          >
+                            {expanded.has(item.id) ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                          </span>
+                        )}
+                        {item.item_type === 'phase' && <em className="milestone-chip phase-chip">Fase</em>}
+                        {item.item_type === 'milestone' && <em className="milestone-chip">Hito</em>}
+                        {item.title}
+                      </span>
+                      <span className="owner-cell">
+                        <UserAvatar name={item.owner_name ?? '-'} avatarUrl={item.owner_avatar_url ?? null} />
+                        {item.owner_name ?? '-'}
+                      </span>
+                      <span>{metrics.actual}%</span>
+                      <span>{metrics.planned}%</span>
+                      <span className={`progress-delta ${metrics.delta < 0 ? 'negative' : metrics.delta > 0 ? 'positive' : ''}`}>
+                        <strong>{metrics.delta > 0 ? '+' : ''}{metrics.delta}%</strong>
+                        <i>{metrics.delta > 0 ? '↑' : metrics.delta < 0 ? '↓' : '•'}</i>
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="progress-timeline">
+                <div className="progress-timeline-head">
+                  <div className="progress-month-row" style={{ width: `${timeline.headers.length * timeline.columnWidth}px` }}>
+                    {timelineMonthBands(timeline).map((band) => (
+                      <span key={`${band.label}-${band.left}`} style={{ left: `${band.left}px`, width: `${band.width}px` }}>
+                        {band.label}
+                      </span>
+                    ))}
+                  </div>
+                  <div className="progress-date-row">
+                    {timeline.headers.map((header) => <span key={header}>{header}</span>)}
+                  </div>
+                </div>
+                <span className="progress-today-line" style={todayLineStyle(timeline)}>
+                  <b>Hoy</b>
+                  <em>{timelineHeaderLabel(startOfDay(new Date()), 'day')}</em>
+                </span>
+                <span className="progress-project-end-line" style={projectEndLineStyle(selectedProject, timeline)}>
+                  <b>Fin de proyecto</b>
+                  <em>{formatDate(selectedProject?.end_date ?? null)}</em>
+                </span>
+                {progressComparisons.map(({ item, metrics }) => {
+                  return (
+                    <button
+                      type="button"
+                      key={item.id}
+                      className={`progress-timeline-row row-${item.item_type} ${selectedItem?.id === item.id ? 'selected' : ''}`}
+                      onClick={() => setSelectedItem(item)}
+                    >
+                      <span className="progress-lane progress-lane-planned">
+                        <i className="progress-plan-bar" style={rangeBarStyle(metrics.plannedStart, metrics.plannedEnd, timeline)}>
+                          <em>Planificado · {metrics.planned}%</em>
+                        </i>
+                      </span>
+                      <span className="progress-lane progress-lane-real">
+                        <i
+                          className={`progress-real-bar ${metrics.delta < 0 ? 'negative' : metrics.delta > 0 ? 'positive' : ''}`}
+                          style={actualProgressBarStyle(metrics.actualStart, metrics.actualEnd, metrics.actual, timeline)}
+                        >
+                          <em>Real · {metrics.actual}%</em>
+                        </i>
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+              {progressComparisons.length === 0 && (
+                <div className="empty-documents">No hay actividades para comparar con el criterio actual.</div>
+              )}
+            </div>
+            <div className="progress-bottom-legend">
+              <span><i className="planned-dot" /> Planificado</span>
+              <span><i className="actual-dot" /> Real</span>
+              <span><i className="today-dot" /> Hoy</span>
+              <span><i className="project-end-dot" /> Fin de proyecto</span>
+              <span><i className="critical-dot" /> Ruta crítica</span>
+            </div>
           </div>
         ) : viewMode === 'documents' ? (
           <div className="documents-view">
@@ -1934,63 +2155,25 @@ export function App() {
       {rowOpen && (
         <div className="modal-backdrop" role="presentation" onClick={() => setRowOpen(false)}>
           <form className="upload-modal row-modal" onSubmit={handleCreateRow} onClick={(event) => event.stopPropagation()}>
-            <header className="row-modal-closebar">
+            <header className="row-modal-header">
+              <div className="edit-title">
+                <span className="modal-title-icon create-icon"><CalendarDays size={20} /></span>
+                <div>
+                  <h2>Nueva actividad</h2>
+                  <span>Crea una actividad y agrégala al cronograma del proyecto</span>
+                </div>
+              </div>
               <button type="button" className="modal-close" onClick={() => setRowOpen(false)} aria-label="Cerrar modal">
                 <X size={18} />
               </button>
             </header>
 
-            <div className="row-modal-actions">
-              <div className="edit-title">
-                <span className="modal-title-icon create-icon"><Plus size={18} /></span>
-                <div>
-                  <h2>Nueva fila WBS</h2>
-                  <span>Agrega una fase, hito, actividad o tarea al cronograma.</span>
-                </div>
-              </div>
-              <div className="row-modal-action-buttons">
-                <button type="button" onClick={() => setRowOpen(false)}>Cancelar</button>
-                <button type="submit" className="primary-button"><Save size={17} /> Crear fila</button>
-              </div>
-            </div>
-
-            <section className={`modal-section form-section section-hierarchy ${isSectionCollapsed('row-hierarchy') ? 'collapsed' : ''}`}>
-              <div className="section-head">
-                <span className="section-icon green-icon"><Network size={17} /></span>
-                <div>
-                  <h3>Jerarquía WBS</h3>
-                  <p>Define la posición de esta fila dentro de la estructura WBS.</p>
-                </div>
-                <SectionToggle collapsed={isSectionCollapsed('row-hierarchy')} onToggle={() => toggleSection('row-hierarchy')} />
-              </div>
-              {!isSectionCollapsed('row-hierarchy') && (
-                <div className="section-body">
-                  <div className="form-grid">
-                    <label>Tipo
-                      <select name="item_type" defaultValue="activity">
-                        {itemTypeOptions.map((option) => (
-                          <option key={option.value} value={option.value}>{option.label}</option>
-                        ))}
-                      </select>
-                    </label>
-                    <label>Padre
-                      <SearchableSelect
-                        name="parent_id"
-                        options={wbs.map((item) => ({ value: item.id, label: `${item.wbs_code} - ${item.title}` }))}
-                        placeholder="Sin padre"
-                      />
-                    </label>
-                  </div>
-                </div>
-              )}
-            </section>
-
             <section className={`modal-section form-section section-hierarchy ${isSectionCollapsed('row-dependencies') ? 'collapsed' : ''}`}>
               <div className="section-head">
                 <span className="section-icon green-icon"><Network size={17} /></span>
                 <div>
-                  <h3>Dependencias</h3>
-                  <p>Vincula predecesoras para planificación sin alterar la jerarquía visual.</p>
+                  <h3><b>3.</b> Dependencias <small>(opcional)</small></h3>
+                  <p>Vincula predecesoras para una planificación secuencial.</p>
                 </div>
                 <SectionToggle collapsed={isSectionCollapsed('row-dependencies')} onToggle={() => toggleSection('row-dependencies')} />
               </div>
@@ -2012,26 +2195,54 @@ export function App() {
               <div className="section-head">
                 <span className="section-icon green-icon"><InfoCircle size={17} /></span>
                 <div>
-                  <h3>Información general</h3>
-                  <p>Datos básicos de identificación de la actividad.</p>
+                  <h3><b>1.</b> Datos principales</h3>
+                  <p>Define la información general de la actividad.</p>
                 </div>
                 <SectionToggle collapsed={isSectionCollapsed('row-general')} onToggle={() => toggleSection('row-general')} />
               </div>
               {!isSectionCollapsed('row-general') && (
                 <div className="section-body">
                   <div className="form-grid">
-                    <label>Código WBS<input name="wbs_code" placeholder="7.1" /></label>
-                    <label>Nombre<input name="title" required placeholder="Nueva actividad" /></label>
+                    <label>Tipo de actividad
+                      <select
+                        name="item_type"
+                        value={rowItemType}
+                        onChange={(event) => {
+                          const nextType = event.target.value as WbsItem['item_type'];
+                          setRowItemType(nextType);
+                          if (nextType === 'phase' || nextType === 'milestone') {
+                            setRowParentId('');
+                          }
+                        }}
+                      >
+                        {itemTypeOptions.map((option) => (
+                          <option key={option.value} value={option.value}>{option.label}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <label>Hito / WBS padre
+                      <SearchableSelect
+                        key={`row-parent-${rowItemType}-${rowParentId}`}
+                        name="parent_id"
+                        options={wbs.map((item) => ({ value: item.id, label: `${item.wbs_code} - ${item.title}` }))}
+                        defaultValue={rowParentId}
+                        placeholder={rowItemType === 'phase' || rowItemType === 'milestone' ? 'No aplica para hitos raíz' : 'Selecciona hito o fase'}
+                        onValueChange={setRowParentId}
+                        disabled={rowItemType === 'phase' || rowItemType === 'milestone'}
+                      />
+                    </label>
+                    <label>Código WBS<input name="wbs_code" value={rowWbsCode} readOnly placeholder="Generado automáticamente" /></label>
+                    <label>Nombre de la actividad<input name="title" required placeholder="Ej. Instalación de estructuras metálicas" /></label>
                     <label>Responsable
                       <SearchableSelect
                         name="owner_user_id"
                         options={users.map((user) => ({ value: user.id, label: user.name }))}
                         defaultValue={currentUser?.id ?? ''}
-                        placeholder="Sin responsable"
+                        placeholder="Selecciona responsable"
                       />
                     </label>
                   </div>
-                  <label>Descripción<textarea name="description" rows={3} /></label>
+                  <label>Descripción<textarea name="description" rows={3} placeholder="Agrega una descripción opcional..." /></label>
                 </div>
               )}
             </section>
@@ -2040,15 +2251,15 @@ export function App() {
               <div className="section-head">
                 <span className="section-icon green-icon"><CalendarDays size={17} /></span>
                 <div>
-                  <h3>Planificación</h3>
-                  <p>Define el inicio y fin de la actividad.</p>
+                  <h3><b>2.</b> Planificación</h3>
+                  <p>Define el inicio, fin planificado y duración.</p>
                 </div>
                 <SectionToggle collapsed={isSectionCollapsed('row-planning')} onToggle={() => toggleSection('row-planning')} />
               </div>
               {!isSectionCollapsed('row-planning') && (
                 <div className="section-body form-grid">
-                  <label>Inicio<input name="start_date" type="date" required /></label>
-                  <label>Fin<input name="end_date" type="date" required /></label>
+                  <label>Inicio planificado<input name="start_date" type="date" min={selectedProject?.start_date ?? undefined} max={selectedProject?.end_date ?? undefined} required /></label>
+                  <label>Fin planificado<input name="end_date" type="date" min={selectedProject?.start_date ?? undefined} max={selectedProject?.end_date ?? undefined} required /></label>
                 </div>
               )}
             </section>
@@ -2057,21 +2268,21 @@ export function App() {
               <div className="section-head">
                 <span className="section-icon green-icon"><BarChart3 size={17} /></span>
                 <div>
-                  <h3>Seguimiento</h3>
-                  <p>Estado actual y progreso de la actividad.</p>
+                  <h3><b>4.</b> Seguimiento</h3>
+                  <p>Estado actual y avance de la actividad.</p>
                 </div>
                 <SectionToggle collapsed={isSectionCollapsed('row-tracking')} onToggle={() => toggleSection('row-tracking')} />
               </div>
               {!isSectionCollapsed('row-tracking') && (
                 <div className="section-body form-grid">
-                  <label>Avance %<input name="progress_percent" type="number" min="0" max="100" defaultValue="0" /></label>
-                  <label>Estado
+                  <label>Estado actual
                     <select className="state-select" name="status" defaultValue="not_started">
                       {statusOptions.map((status) => (
                         <option key={status} value={status}>{statusLabel[status]}</option>
                       ))}
                     </select>
                   </label>
+                  <label>Avance real (%)<input name="progress_percent" type="number" min="0" max="100" defaultValue="0" /></label>
                   <label>Prioridad
                     <select name="priority" defaultValue="medium">
                       <option value="low">Baja</option>
@@ -2090,6 +2301,10 @@ export function App() {
                 </div>
               )}
             </section>
+            <footer className="row-modal-footer">
+              <button type="button" onClick={() => setRowOpen(false)}>Cancelar</button>
+              <button type="submit" className="primary-button"><Save size={17} /> Crear actividad</button>
+            </footer>
           </form>
         </div>
       )}
@@ -2134,7 +2349,15 @@ export function App() {
               <label>Código<input name="code" required placeholder="PRJ-NUEVO-003" defaultValue={projectImportDraft?.project.project_code ?? ''} /></label>
               <label>Nombre<input name="name" required placeholder="Nuevo proyecto sostenible" defaultValue={projectImportDraft?.project.project_name ?? ''} /></label>
             </div>
-            <label>Cliente<input name="client_name" placeholder="Cliente" defaultValue={projectImportDraft?.project.client_name ?? ''} /></label>
+            <label>Cliente
+              <SearchableSelect
+                key={`project-client-${projectImportDraft?.project.client_name ?? 'manual'}`}
+                name="client_name"
+                options={(adminOverview?.organizations ?? []).filter((organization) => organization.status === 'active').map((organization) => ({ value: organization.name, label: organization.name }))}
+                defaultValue={projectImportDraft?.project.client_name ?? ''}
+                placeholder="Seleccionar organización"
+              />
+            </label>
             <label>Descripción<textarea name="description" rows={3} defaultValue={projectImportDraft?.project.project_description ?? ''} /></label>
             <div className="project-create-grid">
               <label>Inicio<input name="start_date" type="date" required defaultValue={projectImportDraft?.project.project_start_date ?? ''} /></label>
@@ -2335,6 +2558,7 @@ function SearchableSelect({
   placeholder = 'Buscar...',
   required = false,
   onValueChange,
+  disabled = false,
 }: {
   name?: string;
   options: Array<{ value: string | number; label: string }>;
@@ -2342,6 +2566,7 @@ function SearchableSelect({
   placeholder?: string;
   required?: boolean;
   onValueChange?: (value: string) => void;
+  disabled?: boolean;
 }) {
   const defaultOption = options.find((option) => String(option.value) === String(defaultValue));
   const [text, setText] = useState(defaultOption?.label ?? '');
@@ -2364,9 +2589,11 @@ function SearchableSelect({
         <input
           className="searchable-select"
           value={text}
-          onFocus={() => setOpen(true)}
-          onClick={() => setOpen(true)}
+          disabled={disabled}
+          onFocus={() => !disabled && setOpen(true)}
+          onClick={() => !disabled && setOpen(true)}
           onChange={(event) => {
+            if (disabled) return;
             setText(event.target.value);
             setValue('');
             setOpen(true);
@@ -2375,11 +2602,11 @@ function SearchableSelect({
           placeholder={placeholder}
           required={required && !value}
         />
-        <button type="button" onMouseDown={(event) => event.preventDefault()} onClick={() => setOpen((current) => !current)} aria-label="Mostrar opciones">
+        <button type="button" disabled={disabled} onMouseDown={(event) => event.preventDefault()} onClick={() => setOpen((current) => !current)} aria-label="Mostrar opciones">
           <ChevronDown size={16} />
         </button>
       </div>
-      {open && (
+      {open && !disabled && (
         <div className="searchable-select-menu">
           {filteredOptions.map((option) => (
             <button
@@ -2684,6 +2911,8 @@ function AdminPage({
   onCreateUser,
   onAssignProjectRole,
   onUpdateUserStatus,
+  onCreateOrganization,
+  onUpdateOrganization,
   onToggleProjectMember,
   onUpdateProjectMemberRole,
 }: {
@@ -2693,11 +2922,15 @@ function AdminPage({
   onCreateUser: (event: React.FormEvent<HTMLFormElement>) => void;
   onAssignProjectRole: (event: React.FormEvent<HTMLFormElement>) => void;
   onUpdateUserStatus: (userId: number, status: 'active' | 'inactive' | 'blocked') => void;
+  onCreateOrganization: (event: React.FormEvent<HTMLFormElement>) => void;
+  onUpdateOrganization: (organization: Organization, payload: { name?: string; tax_id?: string | null; status: 'active' | 'inactive' }) => void;
   onToggleProjectMember: (member: ProjectMember) => void;
   onUpdateProjectMemberRole: (member: ProjectMember, roleId: number) => void;
 }) {
+  const [adminSection, setAdminSection] = useState<'users' | 'organizations'>('users');
   const [permissionUserId, setPermissionUserId] = useState<number | null>(null);
   const [memberToRevoke, setMemberToRevoke] = useState<ProjectMember | null>(null);
+  const [editingOrganizationId, setEditingOrganizationId] = useState<number | null>(null);
   const [createRoleId, setCreateRoleId] = useState<string>('');
   const [usersPage, setUsersPage] = useState(1);
   const [membersPage, setMembersPage] = useState(1);
@@ -2705,10 +2938,10 @@ function AdminPage({
   const roles = overview?.roles ?? [];
   const projects = overview?.projects ?? [];
   const organizations = overview?.organizations ?? [];
+  const activeOrganizations = organizations.filter((organization) => organization.status === 'active');
   const members = overview?.members ?? [];
   const usersPagination = paginate(users, usersPage, 5);
   const membersPagination = paginate(members, membersPage, 4);
-  const activeMembers = members.filter((member) => member.status === 'active').length;
   const projectRoles = roles.filter((role) => role.scope === 'project');
   const defaultRoleId = projectRoles[0]?.id ?? roles[0]?.id ?? '';
   const effectiveCreateRoleId = createRoleId || String(defaultRoleId);
@@ -2736,6 +2969,17 @@ function AdminPage({
     setMemberToRevoke(null);
   }
 
+  function handleOrganizationEditSubmit(event: React.FormEvent<HTMLFormElement>, organization: Organization) {
+    event.preventDefault();
+    const formData = new FormData(event.currentTarget);
+    onUpdateOrganization(organization, {
+      name: String(formData.get('name') ?? organization.name),
+      tax_id: optionalString(formData.get('tax_id')) ?? null,
+      status: String(formData.get('status') ?? organization.status) as 'active' | 'inactive',
+    });
+    setEditingOrganizationId(null);
+  }
+
   return (
     <section className="admin-page">
       {message && <Notice message={message} onDismiss={onDismissMessage} />}
@@ -2750,10 +2994,98 @@ function AdminPage({
         <div className="admin-stats">
           <span><UsersRound size={22} /><strong>{users.length}</strong><em>Usuarios</em></span>
           <span><ShieldCheck size={22} /><strong>{roles.length}</strong><em>Roles</em></span>
-          <span><FileText size={22} /><strong>{activeMembers}</strong><em>Asignaciones activas</em></span>
+          <span><Building2 size={22} /><strong>{activeOrganizations.length}</strong><em>Organizaciones</em></span>
         </div>
       </header>
 
+      <div className="admin-subnav" role="tablist" aria-label="Secciones de administración">
+        <button type="button" className={adminSection === 'users' ? 'active' : ''} onClick={() => setAdminSection('users')}>
+          <UsersRound size={16} /> Usuarios
+        </button>
+        <button type="button" className={adminSection === 'organizations' ? 'active' : ''} onClick={() => setAdminSection('organizations')}>
+          <Building2 size={16} /> Organizaciones
+        </button>
+      </div>
+
+      {adminSection === 'organizations' ? (
+        <section className="admin-grid">
+          <article className="admin-panel admin-full">
+            <div className="dashboard-card-head admin-section-head">
+              <span className="admin-section-icon"><Building2 size={18} /></span>
+              <div>
+                <h2>Crear organización</h2>
+                <span>Agrega clientes u organizaciones para asignarlas a usuarios y proyectos.</span>
+              </div>
+            </div>
+            <form className="organization-form" onSubmit={onCreateOrganization}>
+              <label>Nombre<input name="name" required placeholder="Nombre de la organización" /></label>
+              <label>RUC / Tax ID<input name="tax_id" placeholder="Opcional" /></label>
+              <label>Estado
+                <select name="status" defaultValue="active">
+                  <option value="active">Activo</option>
+                  <option value="inactive">Inactivo</option>
+                </select>
+              </label>
+              <button type="submit" className="primary-button"><Save size={17} /> Crear organización</button>
+            </form>
+          </article>
+
+          <article className="admin-panel admin-full">
+            <div className="dashboard-card-head admin-section-head">
+              <span className="admin-section-icon"><Building2 size={18} /></span>
+              <div>
+                <h2>Organizaciones registradas</h2>
+                <span>Activa o pausa una organización sin borrar su historial.</span>
+              </div>
+            </div>
+            <div className="organization-table">
+              <div className="organization-row organization-head">
+                <span>Organización</span>
+                <span>RUC / Tax ID</span>
+                <span>Estado</span>
+                <span>Acciones</span>
+              </div>
+              {organizations.map((organization) => (
+                editingOrganizationId === organization.id ? (
+                  <form className="organization-row organization-edit-row" key={organization.id} onSubmit={(event) => handleOrganizationEditSubmit(event, organization)}>
+                    <span><input name="name" required defaultValue={organization.name} aria-label="Nombre de organización" /></span>
+                    <span><input name="tax_id" defaultValue={organization.tax_id ?? ''} aria-label="RUC o Tax ID" /></span>
+                    <span>
+                      <select name="status" defaultValue={organization.status} aria-label="Estado de organización">
+                        <option value="active">Activo</option>
+                        <option value="inactive">Inactivo</option>
+                      </select>
+                    </span>
+                    <span className="organization-actions">
+                      <button type="submit" className="primary-button"><Save size={15} /> Guardar</button>
+                      <button type="button" onClick={() => setEditingOrganizationId(null)}>Cancelar</button>
+                    </span>
+                  </form>
+                ) : (
+                  <div className="organization-row" key={organization.id}>
+                    <span><strong>{organization.name}</strong></span>
+                    <span>{organization.tax_id ?? '-'}</span>
+                    <span><StatusBadge status={organization.status} /></span>
+                    <span className="organization-actions">
+                      <button type="button" onClick={() => setEditingOrganizationId(organization.id)}>
+                        <Pencil size={15} /> Editar
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onUpdateOrganization(organization, { status: organization.status === 'active' ? 'inactive' : 'active' })}
+                      >
+                        {organization.status === 'active' ? 'Desactivar' : 'Activar'}
+                      </button>
+                    </span>
+                  </div>
+                )
+              ))}
+              {organizations.length === 0 && <div className="empty-documents">Aún no hay organizaciones registradas.</div>}
+            </div>
+          </article>
+        </section>
+      ) : (
+        <>
       <section className="admin-layout admin-layout-single">
         <form className="admin-panel admin-create-panel" onSubmit={onCreateUser}>
           <div className="dashboard-card-head admin-section-head">
@@ -2768,12 +3100,11 @@ function AdminPage({
             <label>Correo<input name="email" required type="email" placeholder="usuario@empresa.com" /></label>
             <label>Contraseña<input name="password" type="password" minLength={8} defaultValue="Admin123!" /></label>
             <label>Organización
-              <select name="organization_id" defaultValue="">
-                <option value="">Sin organización</option>
-                {organizations.map((organization) => (
-                  <option key={organization.id} value={organization.id}>{organization.name}</option>
-                ))}
-              </select>
+              <SearchableSelect
+                name="organization_id"
+                options={activeOrganizations.map((organization) => ({ value: organization.id, label: organization.name }))}
+                placeholder="Sin organización"
+              />
             </label>
             <label>Teléfono<input name="phone" placeholder="+51..." /></label>
             <label>Estado
@@ -2924,6 +3255,8 @@ function AdminPage({
           />
         </article>
       </section>
+        </>
+      )}
 
       {selectedPermissionUser && (
         <div className="modal-backdrop" role="presentation" onClick={() => setPermissionUserId(null)}>
@@ -3602,6 +3935,11 @@ function projectSchedule(project: Project) {
   return { code: 'on_time', label: 'En plazo' };
 }
 
+function isDateWithinProject(value: string | null | undefined, project: Project | null) {
+  if (!value || !project?.start_date || !project?.end_date) return true;
+  return value >= project.start_date && value <= project.end_date;
+}
+
 function riskLabel(risk: string) {
   return {
     green: 'Verde',
@@ -3615,7 +3953,7 @@ function getProgressInfo(item: WbsItem) {
   const planned = getPlannedProgress(item);
   const baselineEnd = item.baseline_end_date ? new Date(`${item.baseline_end_date}T00:00:00`) : null;
   const currentEnd = item.end_date ? new Date(`${item.end_date}T00:00:00`) : null;
-  const today = new Date('2026-05-25T00:00:00');
+  const today = startOfDay(new Date());
   const isReprogrammed = Boolean(baselineEnd && currentEnd && currentEnd.getTime() > baselineEnd.getTime());
   const isLate = item.end_date ? new Date(`${item.end_date}T00:00:00`) < today && actual < 100 : false;
 
@@ -3631,12 +3969,74 @@ function getProgressInfo(item: WbsItem) {
   return { actual, planned, delta: actual - planned, scheduleCode: 'on_time', scheduleLabel: 'En plazo' };
 }
 
+function getProgressComparison(item: WbsItem, items: WbsItem[]) {
+  const descendants = ['phase', 'milestone'].includes(item.item_type) ? descendantActivityItems(item, items) : [];
+  const sourceItems = descendants.length ? descendants : [item];
+  const actual = averageProgress(sourceItems, (entry) => Number(entry.progress_percent) || 0);
+  const planned = averageProgress(sourceItems, getPlannedProgress);
+  const plannedRange = aggregateDateRange(sourceItems, 'baseline');
+  const actualRange = aggregateDateRange(sourceItems, 'actual');
+
+  return {
+    actual,
+    planned,
+    delta: actual - planned,
+    plannedStart: plannedRange.start,
+    plannedEnd: plannedRange.end,
+    actualStart: actualRange.start,
+    actualEnd: actualRange.end,
+  };
+}
+
+function descendantActivityItems(parent: WbsItem, items: WbsItem[]) {
+  const childrenByParent = new Map<number | null, WbsItem[]>();
+  items.forEach((item) => {
+    const key = item.parent_id ?? null;
+    childrenByParent.set(key, [...(childrenByParent.get(key) ?? []), item]);
+  });
+
+  const descendants: WbsItem[] = [];
+  const walk = (parentId: number) => {
+    for (const child of childrenByParent.get(parentId) ?? []) {
+      if (!['phase', 'milestone'].includes(child.item_type)) {
+        descendants.push(child);
+      }
+      walk(child.id);
+    }
+  };
+  walk(parent.id);
+  return descendants;
+}
+
+function averageProgress(items: WbsItem[], resolver: (item: WbsItem) => number) {
+  if (!items.length) return 0;
+  const total = items.reduce((sum, item) => sum + resolver(item), 0);
+  return Math.round(total / items.length);
+}
+
+function aggregateDateRange(items: WbsItem[], mode: 'baseline' | 'actual') {
+  const dates = items.flatMap((item) => {
+    const startValue = mode === 'baseline' ? (item.baseline_start_date ?? item.start_date) : (item.start_date ?? item.baseline_start_date);
+    const endValue = mode === 'baseline' ? (item.baseline_end_date ?? item.end_date) : (item.end_date ?? item.baseline_end_date);
+    return [startValue, endValue];
+  })
+    .filter(Boolean)
+    .map((date) => parseLocalDate(String(date)))
+    .filter((date): date is Date => Boolean(date));
+
+  if (!dates.length) return { start: null, end: null };
+  return {
+    start: new Date(Math.min(...dates.map(Number))),
+    end: new Date(Math.max(...dates.map(Number))),
+  };
+}
+
 function getPlannedProgress(item: WbsItem) {
   const startValue = item.baseline_start_date ?? item.start_date;
   const endValue = item.baseline_end_date ?? item.end_date;
   if (!startValue || !endValue) return 0;
 
-  const today = new Date('2026-05-25T00:00:00');
+  const today = startOfDay(new Date());
   const start = new Date(`${startValue}T00:00:00`);
   const end = new Date(`${endValue}T00:00:00`);
   if (today <= start) return 0;
@@ -4157,16 +4557,20 @@ function Info({ label, value }: { label: string; value: string }) {
 
 function buildTimeline(items: WbsItem[], project: Project | null, zoom: 'day' | 'week' | 'month') {
   const dates = [
-    ...items.flatMap((item) => [item.start_date, item.end_date]),
+    ...items.flatMap((item) => [item.start_date, item.end_date, item.baseline_start_date, item.baseline_end_date]),
     project?.start_date,
     project?.end_date,
+    project?.baseline_start_date,
+    project?.baseline_end_date,
   ]
     .filter(Boolean)
     .map((date) => parseLocalDate(String(date)))
     .filter((date): date is Date => Boolean(date));
 
   const start = dates.length ? new Date(Math.min(...dates.map(Number))) : new Date();
-  const end = dates.length ? new Date(Math.max(...dates.map(Number))) : new Date();
+  const rawEnd = dates.length ? new Date(Math.max(...dates.map(Number))) : new Date();
+  const minimumVisibleDays = zoom === 'day' ? 14 : zoom === 'week' ? 42 : 180;
+  const end = addDays(start, Math.max(differenceInDays(start, rawEnd), minimumVisibleDays - 1));
   const totalDays = Math.max(1, differenceInDays(start, end) + 1);
   const step = zoom === 'day' ? 1 : zoom === 'week' ? 7 : 30;
   const dayWidth = zoom === 'day' ? 34 : zoom === 'week' ? 18 : 7;
@@ -4189,6 +4593,60 @@ function timelineHeaderLabel(date: Date, zoom: 'day' | 'week' | 'month') {
   return date.toLocaleDateString('es-PE', { day: '2-digit', month: 'short' });
 }
 
+function timelineMonthBands(timeline: ReturnType<typeof buildTimeline>) {
+  const bands: Array<{ label: string; left: number; width: number }> = [];
+  let cursor = 0;
+
+  while (cursor < timeline.totalDays) {
+    const current = addDays(timeline.start, cursor);
+    const month = current.getMonth();
+    const year = current.getFullYear();
+    let length = 0;
+    while (cursor + length < timeline.totalDays) {
+      const date = addDays(timeline.start, cursor + length);
+      if (date.getMonth() !== month || date.getFullYear() !== year) break;
+      length += 1;
+    }
+
+    bands.push({
+      label: current.toLocaleDateString('es-PE', { month: 'long', year: 'numeric' }),
+      left: cursor * timeline.dayWidth,
+      width: Math.max(48, length * timeline.dayWidth),
+    });
+    cursor += length;
+  }
+
+  return bands;
+}
+
+function todayLineStyle(timeline: ReturnType<typeof buildTimeline>): React.CSSProperties {
+  const today = startOfDay(new Date());
+  const offset = differenceInDays(timeline.start, today);
+  if (offset < 0 || offset > timeline.totalDays) {
+    return { display: 'none' };
+  }
+
+  return { left: `${offset * timeline.dayWidth}px` };
+}
+
+function projectEndLineStyle(project: Project | null, timeline: ReturnType<typeof buildTimeline>): React.CSSProperties {
+  if (!project?.end_date) {
+    return { display: 'none' };
+  }
+
+  const end = parseLocalDate(project.end_date);
+  if (!end) {
+    return { display: 'none' };
+  }
+
+  const offset = differenceInDays(timeline.start, end);
+  if (offset < 0 || offset > timeline.totalDays) {
+    return { display: 'none' };
+  }
+
+  return { left: `${offset * timeline.dayWidth}px` };
+}
+
 function barStyle(item: WbsItem, timeline: ReturnType<typeof buildTimeline>): React.CSSProperties {
   if (!item.start_date || !item.end_date) {
     return { left: '0%', width: '0%' };
@@ -4206,6 +4664,99 @@ function barStyle(item: WbsItem, timeline: ReturnType<typeof buildTimeline>): Re
     left: `${offset * timeline.dayWidth}px`,
     width: `${Math.max(8, duration * timeline.dayWidth)}px`,
   };
+}
+
+function rangeBarStyle(start: Date | null, end: Date | null, timeline: ReturnType<typeof buildTimeline>): React.CSSProperties {
+  if (!start || !end) {
+    return { left: '0px', width: '0px' };
+  }
+
+  const offset = Math.max(0, differenceInDays(timeline.start, start));
+  const duration = Math.max(1, differenceInDays(start, end) + 1);
+  return {
+    left: `${offset * timeline.dayWidth}px`,
+    width: `${Math.max(8, duration * timeline.dayWidth)}px`,
+  };
+}
+
+function actualProgressBarStyle(start: Date | null, end: Date | null, actualProgress: number, timeline: ReturnType<typeof buildTimeline>): React.CSSProperties {
+  const actual = Math.max(0, Math.min(100, Math.round(actualProgress)));
+  if (!start || !end || actual <= 0) {
+    return { left: '0px', width: '0px' };
+  }
+
+  const totalDays = Math.max(1, differenceInDays(start, end) + 1);
+  const progressDays = actual >= 100 ? totalDays : Math.max(1, Math.round((totalDays * actual) / 100));
+  const offset = Math.max(0, differenceInDays(timeline.start, start));
+  return {
+    left: `${offset * timeline.dayWidth}px`,
+    width: `${Math.max(8, progressDays * timeline.dayWidth)}px`,
+  };
+}
+
+function generateNextWbsCode(items: WbsItem[], itemType: WbsItem['item_type'], parentValue: string) {
+  const parent = resolveCreateParent(items, itemType, parentValue);
+  if (!parent) {
+    return String(nextRootWbsNumber(items));
+  }
+
+  return `${parent.wbs_code ?? nextRootWbsNumber(items)}.${nextChildWbsNumber(items, parent.id)}`;
+}
+
+function effectiveCreateParentId(items: WbsItem[], itemType: WbsItem['item_type'], parentValue: string) {
+  return resolveCreateParent(items, itemType, parentValue)?.id ?? null;
+}
+
+function resolveCreateParent(items: WbsItem[], itemType: WbsItem['item_type'], parentValue: string) {
+  if (itemType === 'phase' || itemType === 'milestone') {
+    return null;
+  }
+
+  if (parentValue) {
+    return items.find((item) => Number(item.id) === Number(parentValue)) ?? null;
+  }
+
+  return lastRootWbsItem(items);
+}
+
+function nextRootWbsNumber(items: WbsItem[]) {
+  const rootNumbers = items
+    .filter((item) => item.parent_id === null)
+    .map((item) => firstWbsNumber(item.wbs_code))
+    .filter((value): value is number => value !== null);
+
+  return (rootNumbers.length ? Math.max(...rootNumbers) : 0) + 1;
+}
+
+function nextChildWbsNumber(items: WbsItem[], parentId: number) {
+  const childNumbers = items
+    .filter((item) => Number(item.parent_id) === Number(parentId))
+    .map((item) => lastWbsNumber(item.wbs_code))
+    .filter((value): value is number => value !== null);
+
+  return (childNumbers.length ? Math.max(...childNumbers) : 0) + 1;
+}
+
+function lastRootWbsItem(items: WbsItem[]) {
+  return [...items]
+    .filter((item) => item.parent_id === null)
+    .sort((a, b) => {
+      const aNumber = firstWbsNumber(a.wbs_code) ?? 0;
+      const bNumber = firstWbsNumber(b.wbs_code) ?? 0;
+      if (aNumber !== bNumber) return bNumber - aNumber;
+      return Number(b.sort_order ?? 0) - Number(a.sort_order ?? 0);
+    })[0] ?? null;
+}
+
+function firstWbsNumber(code: string | null) {
+  const value = Number(String(code ?? '').split('.')[0]);
+  return Number.isFinite(value) && value > 0 ? value : null;
+}
+
+function lastWbsNumber(code: string | null) {
+  const parts = String(code ?? '').split('.');
+  const value = Number(parts[parts.length - 1]);
+  return Number.isFinite(value) && value > 0 ? value : null;
 }
 
 function dependencyDraftsForItem(itemId: number, dependencies: WbsDependency[]): DependencyDraft[] {
@@ -4236,6 +4787,12 @@ function differenceInDays(start: Date, end: Date) {
 function addDays(date: Date, days: number) {
   const next = new Date(date);
   next.setDate(next.getDate() + days);
+  return next;
+}
+
+function startOfDay(date: Date) {
+  const next = new Date(date);
+  next.setHours(0, 0, 0, 0);
   return next;
 }
 
@@ -4304,6 +4861,11 @@ function hierarchyItemType(parentId: number | null, items: WbsItem[]): WbsItem['
 }
 
 function parseDateValue(value: string) {
+  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    const [year, month, day] = value.split('-').map(Number);
+    return new Date(year, month - 1, day);
+  }
+
   const normalized = value.includes('T') ? value : value.replace(' ', 'T');
   const date = new Date(normalized);
   return Number.isNaN(date.getTime()) ? null : date;

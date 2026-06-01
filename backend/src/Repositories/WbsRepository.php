@@ -51,6 +51,7 @@ final class WbsRepository
         $baselineEndDate = $this->nullable($data['baseline_end_date'] ?? null) ?? $endDate;
         $itemType = $data['item_type'] ?? 'task';
         $parentId = $this->nullableInt($data['parent_id'] ?? null);
+        $wbsCode = $this->nextWbsCode($projectId, $itemType, $parentId);
         $dependencyCreated = false;
 
         $statement = $this->pdo->prepare(
@@ -70,7 +71,7 @@ final class WbsRepository
             'project_id' => $projectId,
             'parent_id' => $parentId,
             'item_type' => $itemType,
-            'wbs_code' => $this->nullable($data['wbs_code'] ?? null),
+            'wbs_code' => $wbsCode,
             'title' => $data['title'],
             'description' => $this->nullable($data['description'] ?? null),
             'owner_user_id' => $this->nullableInt($data['owner_user_id'] ?? null),
@@ -566,6 +567,82 @@ final class WbsRepository
     {
         $statement = $this->pdo->prepare("SELECT end_date FROM projects WHERE id = :id AND is_deleted = FALSE");
         $statement->execute(['id' => $projectId]);
+        $value = $statement->fetchColumn();
+
+        return $value === false ? null : (string) $value;
+    }
+
+    private function nextWbsCode(int $projectId, string $itemType, ?int &$parentId): string
+    {
+        if (in_array($itemType, ['phase', 'milestone'], true)) {
+            $parentId = null;
+            return (string) $this->nextRootWbsNumber($projectId);
+        }
+
+        if ($parentId === null) {
+            $parentId = $this->lastRootWbsId($projectId);
+        }
+
+        if ($parentId === null) {
+            return (string) $this->nextRootWbsNumber($projectId);
+        }
+
+        $parentCode = $this->wbsCodeById($parentId) ?? (string) $this->nextRootWbsNumber($projectId);
+        return $parentCode . '.' . $this->nextChildWbsNumber($projectId, $parentId);
+    }
+
+    private function nextRootWbsNumber(int $projectId): int
+    {
+        $statement = $this->pdo->prepare(
+            "SELECT COALESCE(MAX(CAST(SUBSTRING_INDEX(wbs_code, '.', 1) AS UNSIGNED)), 0) + 1
+             FROM wbs_items
+             WHERE project_id = :project_id
+               AND parent_id IS NULL
+               AND is_deleted = FALSE",
+        );
+        $statement->execute(['project_id' => $projectId]);
+
+        return (int) $statement->fetchColumn();
+    }
+
+    private function nextChildWbsNumber(int $projectId, int $parentId): int
+    {
+        $statement = $this->pdo->prepare(
+            "SELECT COALESCE(MAX(CAST(SUBSTRING_INDEX(wbs_code, '.', -1) AS UNSIGNED)), 0) + 1
+             FROM wbs_items
+             WHERE project_id = :project_id
+               AND parent_id = :parent_id
+               AND is_deleted = FALSE",
+        );
+        $statement->execute([
+            'project_id' => $projectId,
+            'parent_id' => $parentId,
+        ]);
+
+        return (int) $statement->fetchColumn();
+    }
+
+    private function lastRootWbsId(int $projectId): ?int
+    {
+        $statement = $this->pdo->prepare(
+            "SELECT id
+             FROM wbs_items
+             WHERE project_id = :project_id
+               AND parent_id IS NULL
+               AND is_deleted = FALSE
+             ORDER BY CAST(SUBSTRING_INDEX(wbs_code, '.', 1) AS UNSIGNED) DESC, sort_order DESC, id DESC
+             LIMIT 1",
+        );
+        $statement->execute(['project_id' => $projectId]);
+        $value = $statement->fetchColumn();
+
+        return $value === false ? null : (int) $value;
+    }
+
+    private function wbsCodeById(int $id): ?string
+    {
+        $statement = $this->pdo->prepare("SELECT wbs_code FROM wbs_items WHERE id = :id AND is_deleted = FALSE");
+        $statement->execute(['id' => $id]);
         $value = $statement->fetchColumn();
 
         return $value === false ? null : (string) $value;
