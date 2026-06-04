@@ -77,9 +77,9 @@ SELECT @project_infra, @admin_id, id FROM roles WHERE name = 'admin_global';
 INSERT INTO project_members (project_id, user_id, role_id)
 SELECT @project_infra, @pm_infra_id, id FROM roles WHERE name = 'project_manager';
 INSERT INTO project_members (project_id, user_id, role_id)
-SELECT @project_infra, @civil_id, id FROM roles WHERE name = 'activity_owner';
+SELECT @project_infra, @civil_id, id FROM roles WHERE name = 'project_manager';
 INSERT INTO project_members (project_id, user_id, role_id)
-SELECT @project_infra, @reviewer_id, id FROM roles WHERE name = 'document_reviewer';
+SELECT @project_infra, @reviewer_id, id FROM roles WHERE name = 'project_manager';
 INSERT INTO project_members (project_id, user_id, role_id)
 SELECT @project_infra, @client_id, id FROM roles WHERE name = 'external_client';
 
@@ -88,9 +88,9 @@ SELECT @project_energy, @admin_id, id FROM roles WHERE name = 'admin_global';
 INSERT INTO project_members (project_id, user_id, role_id)
 SELECT @project_energy, @pm_energy_id, id FROM roles WHERE name = 'project_manager';
 INSERT INTO project_members (project_id, user_id, role_id)
-SELECT @project_energy, @electrical_id, id FROM roles WHERE name = 'activity_owner';
+SELECT @project_energy, @electrical_id, id FROM roles WHERE name = 'project_manager';
 INSERT INTO project_members (project_id, user_id, role_id)
-SELECT @project_energy, @reviewer_id, id FROM roles WHERE name = 'document_reviewer';
+SELECT @project_energy, @reviewer_id, id FROM roles WHERE name = 'project_manager';
 INSERT INTO project_members (project_id, user_id, role_id)
 SELECT @project_energy, @client_id, id FROM roles WHERE name = 'external_client';
 

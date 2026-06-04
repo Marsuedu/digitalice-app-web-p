@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Controllers;
 
+use App\Config\Config;
 use App\Http\Request;
 use App\Http\Response;
 use App\Repositories\UserRepository;
@@ -19,9 +20,14 @@ final class AuthController
     {
         $email = strtolower(trim((string) Request::input('email')));
         $password = (string) Request::input('password');
+        $recaptchaToken = trim((string) Request::input('recaptcha_token', ''));
 
         if ($email === '' || $password === '') {
             Response::error('invalid_credentials', 'Ingresa correo y contraseña.', 422);
+        }
+
+        if (!$this->verifyRecaptcha($recaptchaToken)) {
+            Response::error('invalid_recaptcha', 'Por favor, verifica que no eres un robot.', 422);
         }
 
         $user = $this->users->findByEmail($email);
@@ -180,6 +186,55 @@ final class AuthController
     private function notify(string $email, string $subject, string $body): void
     {
         $this->mailer?->send($email, $subject, $body);
+    }
+
+    private function verifyRecaptcha(string $token): bool
+    {
+        $secret = trim((string) Config::get('RECAPTCHA_SECRET_KEY', ''));
+        if ($secret === '' || $token === '') {
+            return false;
+        }
+
+        if ((string) Config::get('APP_ENV', 'local') === 'local'
+            && $secret === '6LeIxAcTAAAAAGG-vFI1TnRWxMZNFuojJ4WifJWe') {
+            return true;
+        }
+
+        $curl = curl_init('https://www.google.com/recaptcha/api/siteverify');
+        if ($curl === false) {
+            return false;
+        }
+
+        curl_setopt_array($curl, [
+            CURLOPT_POST => true,
+            CURLOPT_POSTFIELDS => http_build_query([
+                'secret' => $secret,
+                'response' => $token,
+                'remoteip' => $_SERVER['REMOTE_ADDR'] ?? '',
+            ]),
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_TIMEOUT => 8,
+            CURLOPT_CONNECTTIMEOUT => 4,
+        ]);
+
+        $response = curl_exec($curl);
+        $status = (int) curl_getinfo($curl, CURLINFO_RESPONSE_CODE);
+        curl_close($curl);
+
+        if ($response === false || $status < 200 || $status >= 300) {
+            return false;
+        }
+
+        $payload = json_decode((string) $response, true);
+        if (!is_array($payload) || ($payload['success'] ?? false) !== true) {
+            return false;
+        }
+
+        $action = (string) ($payload['action'] ?? '');
+        $score = (float) ($payload['score'] ?? 0);
+        $minimumScore = (float) Config::get('RECAPTCHA_MIN_SCORE', '0.5');
+
+        return $action === 'login' && $score >= $minimumScore;
     }
 
     private function publicUser(array $user): array

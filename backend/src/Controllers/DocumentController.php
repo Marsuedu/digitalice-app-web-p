@@ -14,8 +14,9 @@ use App\Storage\StorageProviderInterface;
 final class DocumentController
 {
     private const DEFAULT_MAX_UPLOAD_BYTES = 104857600;
-    private const DEFAULT_ALLOWED_EXTENSIONS = ['pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx'];
+    private const DEFAULT_ALLOWED_EXTENSIONS = ['pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'zip'];
     private const VALID_STATUSES = ['in_review', 'observed', 'approved', 'rejected'];
+    private const EXTERNAL_CLIENT_VISIBLE_STATUSES = ['in_review', 'observed', 'approved'];
 
     public function __construct(
         private readonly DocumentRepository $documents,
@@ -26,18 +27,42 @@ final class DocumentController
 
     public function byProject(array $params): void
     {
-        Response::json(['data' => $this->documents->byProject((int) $params['projectId'])]);
+        $userId = $this->requireUser();
+        $projectId = (int) $params['projectId'];
+        $this->requireDocumentRead($userId, $projectId);
+
+        Response::json([
+            'data' => $this->documents->byProject($projectId, $this->documentStatusFilterFor($userId, $projectId)),
+        ]);
     }
 
     public function byWbs(array $params): void
     {
-        Response::json(['data' => $this->documents->byWbs((int) $params['wbsId'])]);
+        $userId = $this->requireUser();
+        $wbsId = (int) $params['wbsId'];
+        $projectId = $this->documents->projectIdForWbs($wbsId);
+        if ($projectId === null) {
+            Response::error('wbs_not_found', 'Actividad no encontrada.', 404);
+        }
+        $this->requireDocumentRead($userId, $projectId);
+
+        Response::json([
+            'data' => $this->documents->byWbs($wbsId, $this->documentStatusFilterFor($userId, $projectId)),
+        ]);
     }
 
     public function open(array $params): void
     {
+        $userId = $this->requireUser();
         $document = $this->documents->find((int) $params['id']);
         if (!$document) {
+            Response::error('document_not_found', 'Documento no encontrado.', 404);
+        }
+        $projectId = (int) $document['project_id'];
+        $this->requireDocumentRead($userId, $projectId);
+
+        $statusFilter = $this->documentStatusFilterFor($userId, $projectId);
+        if ($statusFilter !== null && !in_array((string) $document['status'], $statusFilter, true)) {
             Response::error('document_not_found', 'Documento no encontrado.', 404);
         }
 
@@ -52,6 +77,11 @@ final class DocumentController
 
     public function upload(): void
     {
+        $userId = Request::bearerUserId();
+        if (!$userId) {
+            Response::error('unauthorized', 'Sesión no encontrada.', 401);
+        }
+
         $file = Request::file('file');
         $uploadError = $file['error'] ?? UPLOAD_ERR_NO_FILE;
         if (!$file || $uploadError !== UPLOAD_ERR_OK) {
@@ -145,6 +175,29 @@ final class DocumentController
         Response::json(['data' => $updated]);
     }
 
+    public function destroy(array $params): void
+    {
+        $id = (int) $params['id'];
+        $document = $this->documents->find($id);
+        if (!$document) {
+            Response::error('document_not_found', 'Documento no encontrado.', 404);
+        }
+
+        $userId = Request::bearerUserId();
+        if (!$userId) {
+            Response::error('unauthorized', 'SesiÃ³n no encontrada.', 401);
+        }
+        if (!$this->users->hasProjectPermission($userId, (int) $document['project_id'], 'documents.review')) {
+            Response::error('forbidden', 'No tienes permiso para eliminar el documento.', 403);
+        }
+
+        if (!$this->documents->delete($id, $userId)) {
+            Response::error('document_not_found', 'Documento no encontrado.', 404);
+        }
+
+        Response::json(['data' => ['deleted' => true]]);
+    }
+
     private function allowedExtensions(): array
     {
         $configured = (string) Config::get('DOCUMENT_ALLOWED_EXTENSIONS', '');
@@ -193,5 +246,46 @@ final class DocumentController
         }
 
         return $bytes . ' B';
+    }
+
+    private function requireUser(): int
+    {
+        $userId = Request::bearerUserId() ?? $this->queryTokenUserId();
+        if (!$userId) {
+            Response::error('unauthorized', 'SesiÃ³n no encontrada.', 401);
+        }
+
+        return $userId;
+    }
+
+    private function requireDocumentRead(int $userId, int $projectId): void
+    {
+        if (!$this->users->hasProjectPermission($userId, $projectId, 'documents.read')) {
+            Response::error('forbidden', 'No tienes permiso para ver documentos en este proyecto.', 403);
+        }
+    }
+
+    private function documentStatusFilterFor(int $userId, int $projectId): ?array
+    {
+        if ($this->users->isGlobalAdmin($userId)) {
+            return null;
+        }
+
+        return $this->users->hasProjectRole($userId, $projectId, 'external_client')
+            ? self::EXTERNAL_CLIENT_VISIBLE_STATUSES
+            : null;
+    }
+
+    private function queryTokenUserId(): ?int
+    {
+        $token = (string) ($_GET['token'] ?? '');
+        if ($token === '') {
+            return null;
+        }
+
+        $payload = json_decode(base64_decode($token, true) ?: '', true);
+        $userId = (int) ($payload['user_id'] ?? 0);
+
+        return $userId > 0 ? $userId : null;
     }
 }

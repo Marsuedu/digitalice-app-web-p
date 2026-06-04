@@ -34,7 +34,8 @@ foreach ($envFiles as $envFile) {
         [$name, $value] = explode('=', $line, 2);
         $name = trim($name);
         $value = trim($value, " \t\n\r\0\x0B\"'");
-        if (getenv($name) === false) {
+        $currentValue = getenv($name);
+        if ($currentValue === false || $currentValue === '') {
             putenv($name . '=' . $value);
             $_ENV[$name] = $value;
         }

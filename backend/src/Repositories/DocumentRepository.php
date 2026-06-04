@@ -13,8 +13,9 @@ final class DocumentRepository
     {
     }
 
-    public function byProject(int $projectId): array
+    public function byProject(int $projectId, ?array $allowedStatuses = null): array
     {
+        [$statusSql, $statusParams] = $this->statusFilterSql($allowedStatuses);
         $statement = $this->pdo->prepare(
             "SELECT d.*, u.name AS owner_name, cu.name AS created_by_name, uu.name AS updated_by_name,
                     dl.wbs_item_id, dl.link_type, w.wbs_code, w.title AS wbs_title
@@ -25,15 +26,17 @@ final class DocumentRepository
              LEFT JOIN document_links dl ON dl.document_id = d.id
              LEFT JOIN wbs_items w ON w.id = dl.wbs_item_id
              WHERE d.project_id = :project_id AND d.is_deleted = FALSE
+             {$statusSql}
              ORDER BY d.updated_at DESC, d.created_at DESC",
         );
-        $statement->execute(['project_id' => $projectId]);
+        $statement->execute(['project_id' => $projectId, ...$statusParams]);
 
         return $statement->fetchAll();
     }
 
-    public function byWbs(int $wbsId): array
+    public function byWbs(int $wbsId, ?array $allowedStatuses = null): array
     {
+        [$statusSql, $statusParams] = $this->statusFilterSql($allowedStatuses);
         $statement = $this->pdo->prepare(
             "SELECT d.*, cu.name AS created_by_name, uu.name AS updated_by_name, dl.wbs_item_id, dl.link_type
              FROM document_links dl
@@ -41,9 +44,10 @@ final class DocumentRepository
              LEFT JOIN users cu ON cu.id = d.created_by
              LEFT JOIN users uu ON uu.id = d.updated_by
              WHERE dl.wbs_item_id = :wbs_id AND d.is_deleted = FALSE
+             {$statusSql}
              ORDER BY d.updated_at DESC, d.created_at DESC",
         );
-        $statement->execute(['wbs_id' => $wbsId]);
+        $statement->execute(['wbs_id' => $wbsId, ...$statusParams]);
 
         return $statement->fetchAll();
     }
@@ -232,6 +236,56 @@ final class DocumentRepository
         return $this->find($id);
     }
 
+    public function delete(int $id, int $userId): bool
+    {
+        $current = $this->find($id);
+        if (!$current) {
+            return false;
+        }
+
+        $statement = $this->pdo->prepare(
+            "UPDATE documents
+             SET is_deleted = TRUE,
+                 updated_by = :updated_by
+             WHERE id = :id AND is_deleted = FALSE",
+        );
+        $statement->execute([
+            'id' => $id,
+            'updated_by' => $userId,
+        ]);
+
+        if ($statement->rowCount() === 0) {
+            return false;
+        }
+
+        $this->insertAuditLog(
+            (int) $current['project_id'],
+            $id,
+            'Documento eliminado',
+            [
+                'is_deleted' => false,
+                'title' => $current['title'] ?? null,
+                'document_code' => $current['document_code'] ?? null,
+            ],
+            [
+                'is_deleted' => true,
+                'title' => $current['title'] ?? null,
+                'document_code' => $current['document_code'] ?? null,
+            ],
+            $userId,
+        );
+
+        foreach ($this->linkedWbsIds($id) as $wbsId) {
+            $this->insertWbsDocumentAudit((int) $current['project_id'], $wbsId, 'Documento eliminado', [
+                'document_id' => $id,
+                'document_code' => $current['document_code'] ?? null,
+                'title' => $current['title'] ?? null,
+            ], $userId);
+        }
+
+        return true;
+    }
+
     public function find(int $id): array
     {
         $statement = $this->pdo->prepare(
@@ -239,11 +293,25 @@ final class DocumentRepository
              FROM documents d
              LEFT JOIN users cu ON cu.id = d.created_by
              LEFT JOIN users uu ON uu.id = d.updated_by
-             WHERE d.id = :id",
+             WHERE d.id = :id AND d.is_deleted = FALSE",
         );
         $statement->execute(['id' => $id]);
 
         return $statement->fetch() ?: [];
+    }
+
+    public function projectIdForWbs(int $wbsId): ?int
+    {
+        $statement = $this->pdo->prepare(
+            "SELECT project_id
+             FROM wbs_items
+             WHERE id = :id AND is_deleted = FALSE
+             LIMIT 1",
+        );
+        $statement->execute(['id' => $wbsId]);
+        $value = $statement->fetchColumn();
+
+        return $value === false ? null : (int) $value;
     }
 
     private function insertAuditLog(int $projectId, int $documentId, string $action, ?array $oldValues, array $newValues, ?int $userId): void
@@ -330,5 +398,30 @@ final class DocumentRepository
             'ip_address' => $_SERVER['REMOTE_ADDR'] ?? null,
             'user_agent' => $_SERVER['HTTP_USER_AGENT'] ?? null,
         ]);
+    }
+
+    private function statusFilterSql(?array $allowedStatuses): array
+    {
+        if ($allowedStatuses === null) {
+            return ['', []];
+        }
+
+        $allowedStatuses = array_values(array_unique(array_filter(
+            $allowedStatuses,
+            static fn (mixed $status): bool => is_string($status) && $status !== '',
+        )));
+        if ($allowedStatuses === []) {
+            return [' AND 1 = 0', []];
+        }
+
+        $placeholders = [];
+        $params = [];
+        foreach ($allowedStatuses as $index => $status) {
+            $name = 'status_' . $index;
+            $placeholders[] = ':' . $name;
+            $params[$name] = $status;
+        }
+
+        return [' AND d.status IN (' . implode(',', $placeholders) . ')', $params];
     }
 }

@@ -190,7 +190,7 @@ final class ProjectRepository
         return $statement->rowCount() > 0;
     }
 
-    public function dashboard(int $projectId): array
+    public function dashboard(int $projectId, ?array $documentStatuses = null): array
     {
         $statement = $this->pdo->prepare(
             "SELECT
@@ -204,6 +204,7 @@ final class ProjectRepository
         $statement->execute(['project_id' => $projectId]);
         $wbs = $statement->fetch() ?: [];
 
+        [$documentStatusSql, $documentStatusParams] = $this->documentStatusFilterSql($documentStatuses);
         $statement = $this->pdo->prepare(
             "SELECT
                 COUNT(*) AS total_documents,
@@ -213,9 +214,10 @@ final class ProjectRepository
                 SUM(status = 'rejected') AS rejected_documents,
                 SUM(status IN ('uploaded','in_review','pending_upload','rejected','expired')) AS pending_documents
              FROM documents
-             WHERE project_id = :project_id AND is_deleted = FALSE",
+             WHERE project_id = :project_id AND is_deleted = FALSE
+             {$documentStatusSql}",
         );
-        $statement->execute(['project_id' => $projectId]);
+        $statement->execute(['project_id' => $projectId, ...$documentStatusParams]);
         $documents = $statement->fetch() ?: [];
 
         $statement = $this->pdo->prepare(
@@ -245,6 +247,31 @@ final class ProjectRepository
         }
 
         return (int) $value;
+    }
+
+    private function documentStatusFilterSql(?array $documentStatuses): array
+    {
+        if ($documentStatuses === null) {
+            return ['', []];
+        }
+
+        $documentStatuses = array_values(array_unique(array_filter(
+            $documentStatuses,
+            static fn (mixed $status): bool => is_string($status) && $status !== '',
+        )));
+        if ($documentStatuses === []) {
+            return [' AND 1 = 0', []];
+        }
+
+        $placeholders = [];
+        $params = [];
+        foreach ($documentStatuses as $index => $status) {
+            $name = 'document_status_' . $index;
+            $placeholders[] = ':' . $name;
+            $params[$name] = $status;
+        }
+
+        return [' AND status IN (' . implode(',', $placeholders) . ')', $params];
     }
 
     private function userProjectPermissions(int $userId, int $projectId, bool $isGlobalAdmin): array

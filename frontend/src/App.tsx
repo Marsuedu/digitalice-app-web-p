@@ -41,6 +41,15 @@ import {
 } from 'lucide-react';
 import { api, AdminOverview, CreateProjectPayload, CreateWbsPayload, Dashboard, DocumentItem, documentOpenUrl, Organization, Project, ProjectMember, Role, User, WbsDependency, WbsHistoryItem, WbsItem } from './lib/api';
 
+declare global {
+  interface Window {
+    grecaptcha?: {
+      ready: (callback: () => void) => void;
+      execute: (siteKey: string, options: { action: string }) => Promise<string>;
+    };
+  }
+}
+
 const statusLabel: Record<string, string> = {
   draft: 'Borrador',
   not_started: 'No iniciado',
@@ -71,12 +80,44 @@ const activityTabLabel: Record<(typeof activityTabs)[number], string> = {
   history: 'Historial',
 };
 
-const documentUploadExtensions = ['PDF', 'DOC', 'DOCX', 'XLS', 'XLSX', 'PPT', 'PPTX'];
-const documentUploadAccept = '.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx';
+const documentUploadExtensions = ['PDF', 'DOC', 'DOCX', 'XLS', 'XLSX', 'PPT', 'PPTX', 'ZIP'];
+const documentUploadAccept = '.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.zip';
 const documentUploadMaxBytes = 100 * 1024 * 1024;
 const documentUploadMaxLabel = '100 MB';
 const documentUploadFormatsLabel = documentUploadExtensions.join(', ');
 const documentStatusOptions = ['in_review', 'observed', 'approved', 'rejected'];
+const recaptchaSiteKey = import.meta.env.VITE_RECAPTCHA_SITE_KEY ?? '';
+const documentKanbanColumns = [
+  {
+    id: 'todo',
+    title: 'Por Hacer',
+    caption: 'Pendientes',
+    statuses: ['pending_upload', 'uploaded', 'rejected', 'expired'],
+    accent: 'todo',
+  },
+  {
+    id: 'review',
+    title: 'En Revisión',
+    caption: 'En curso',
+    statuses: ['in_review'],
+    accent: 'review',
+  },
+  {
+    id: 'observed',
+    title: 'Observado',
+    caption: 'Con comentarios',
+    statuses: ['observed'],
+    accent: 'observed',
+  },
+  {
+    id: 'approved',
+    title: 'Aprobado',
+    caption: 'Liberados',
+    statuses: ['approved'],
+    accent: 'approved',
+  },
+] as const;
+type DocumentKanbanColumnId = (typeof documentKanbanColumns)[number]['id'];
 const itemTypeOptions: Array<{ value: WbsItem['item_type']; label: string }> = [
   { value: 'phase', label: 'Fase' },
   { value: 'milestone', label: 'Hito' },
@@ -120,8 +161,10 @@ export function App() {
       return null;
     }
   });
-  const [loginEmail, setLoginEmail] = useState('admin@example.com');
-  const [loginPassword, setLoginPassword] = useState('Admin123!');
+  const [loginEmail, setLoginEmail] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
+  const [recaptchaReady, setRecaptchaReady] = useState(false);
+  const [loginSubmitting, setLoginSubmitting] = useState(false);
   const [users, setUsers] = useState<User[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
   const [adminOverview, setAdminOverview] = useState<AdminOverview | null>(null);
@@ -137,13 +180,18 @@ export function App() {
   const [dependencies, setDependencies] = useState<WbsDependency[]>([]);
   const [documents, setDocuments] = useState<DocumentItem[]>([]);
   const [activityDocuments, setActivityDocuments] = useState<DocumentItem[]>([]);
+  const [documentWbsFilter, setDocumentWbsFilter] = useState<'all' | string>('all');
+  const [previewDocument, setPreviewDocument] = useState<DocumentItem | null>(null);
+  const [documentToDelete, setDocumentToDelete] = useState<DocumentItem | null>(null);
   const [selectedItem, setSelectedItem] = useState<WbsItem | null>(null);
   const [history, setHistory] = useState<WbsHistoryItem[]>([]);
   const [activityTab, setActivityTab] = useState<(typeof activityTabs)[number]>('comments');
   const [expanded, setExpanded] = useState<Set<number>>(new Set());
   const [filter, setFilter] = useState('');
   const [viewMode, setViewMode] = useState<'sheet' | 'gantt' | 'progress' | 'documents'>('sheet');
-  const [zoom, setZoom] = useState<'day' | 'week' | 'month'>('week');
+  const [zoom, setZoom] = useState<'weeks' | 'months' | 'quarters'>('months');
+  const [ganttSidebarWidth, setGanttSidebarWidth] = useState(400);
+  const isResizingRef = useRef(false);
   const [uploadOpen, setUploadOpen] = useState(false);
   const [uploadFileMeta, setUploadFileMeta] = useState<{ name: string; size: string } | null>(null);
   const [quickUploadFileMeta, setQuickUploadFileMeta] = useState<{ name: string; size: string } | null>(null);
@@ -170,10 +218,14 @@ export function App() {
   const selectedProject = projects.find((project) => project.id === selectedProjectId) ?? null;
   const canAdmin = Boolean(currentUser?.is_global_admin || currentUser?.email === 'admin@example.com');
   const selectedProjectPermissions = selectedProject?.permissions ?? [];
+  const selectedProjectRoles = selectedProject?.user_roles ?? [];
+  const isProjectReadOnlyRole = !canAdmin && selectedProjectRoles.some((role) => role === 'viewer' || role === 'external_client');
   const canCreateProject = canAdmin;
-  const canEditWbs = canAdmin || selectedProjectPermissions.includes('wbs.write');
-  const canUpdateProgress = canAdmin || selectedProjectPermissions.includes('wbs.progress');
-  const canUploadDocuments = canAdmin || selectedProjectPermissions.includes('documents.upload');
+  const canEditWbs = !isProjectReadOnlyRole && (canAdmin || selectedProjectPermissions.includes('wbs.write'));
+  const canUpdateProgress = !isProjectReadOnlyRole && (canAdmin || selectedProjectPermissions.includes('wbs.progress'));
+  const canUploadDocuments = !isProjectReadOnlyRole && (canAdmin || selectedProjectPermissions.includes('documents.upload'));
+  const canReviewDocuments = !isProjectReadOnlyRole && (canAdmin || selectedProjectPermissions.includes('documents.review'));
+  const canComment = !isProjectReadOnlyRole && (canAdmin || selectedProjectPermissions.includes('comments.write'));
   const visibleActivity = history.filter((event) => {
     if (activityTab === 'comments') return event.event_type === 'comment';
     return event.event_type === activityTab;
@@ -181,25 +233,107 @@ export function App() {
   const generatedRowWbsCode = useMemo(() => generateNextWbsCode(wbs, rowItemType, rowParentId), [wbs, rowItemType, rowParentId]);
 
   useEffect(() => {
+    const handleMouseMove = (e: MouseEvent) => {
+      if (!isResizingRef.current) return;
+      setGanttSidebarWidth(Math.min(Math.max(e.clientX - 64, 250), 800));
+    };
+    const handleMouseUp = () => {
+      isResizingRef.current = false;
+      document.body.style.cursor = '';
+    };
+    document.addEventListener('mousemove', handleMouseMove);
+    document.addEventListener('mouseup', handleMouseUp);
+    return () => {
+      document.removeEventListener('mousemove', handleMouseMove);
+      document.removeEventListener('mouseup', handleMouseUp);
+    };
+  }, []);
+
+  useEffect(() => {
     setMessage(null);
     setProfileMenuOpen(false);
   }, [activePage, selectedProjectId, viewMode]);
+
+  useEffect(() => {
+    if (currentUser || !recaptchaSiteKey) return;
+
+    const markReady = () => {
+      window.grecaptcha?.ready(() => setRecaptchaReady(true));
+    };
+
+    if (window.grecaptcha) {
+      markReady();
+      return;
+    }
+
+    const existingScript = document.getElementById('google-recaptcha-v3');
+    if (existingScript) {
+      existingScript.addEventListener('load', markReady, { once: true });
+      return;
+    }
+
+    const script = document.createElement('script');
+    script.id = 'google-recaptcha-v3';
+    script.src = `https://www.google.com/recaptcha/api.js?render=${encodeURIComponent(recaptchaSiteKey)}`;
+    script.async = true;
+    script.defer = true;
+    script.addEventListener('load', markReady, { once: true });
+    script.addEventListener('error', () => {
+      setRecaptchaReady(false);
+      setMessage('No se pudo cargar reCAPTCHA. Revisa la conexion e intenta nuevamente.');
+    }, { once: true });
+    document.head.appendChild(script);
+  }, [currentUser]);
+
+  useEffect(() => {
+    setDocumentWbsFilter('all');
+    setPreviewDocument(null);
+    setDocumentToDelete(null);
+  }, [selectedProjectId]);
 
   useEffect(() => {
     if (!rowOpen) return;
     setRowWbsCode(generatedRowWbsCode);
   }, [generatedRowWbsCode, rowOpen]);
 
+  async function getRecaptchaLoginToken(): Promise<string> {
+    if (!recaptchaSiteKey || !window.grecaptcha) {
+      throw new Error('reCAPTCHA no esta listo. Recarga la pagina e intenta nuevamente.');
+    }
+
+    return new Promise((resolve, reject) => {
+      window.grecaptcha?.ready(() => {
+        window.grecaptcha
+          ?.execute(recaptchaSiteKey, { action: 'login' })
+          .then(resolve)
+          .catch(() => reject(new Error('No se pudo validar reCAPTCHA.')));
+      });
+    });
+  }
+
   async function handleLogin(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setMessage(null);
+    if (!recaptchaSiteKey) {
+      setMessage('Falta configurar la clave publica de reCAPTCHA.');
+      return;
+    }
+    if (!recaptchaReady) {
+      setMessage('reCAPTCHA aun se esta cargando. Intenta nuevamente en unos segundos.');
+      return;
+    }
+
+    setLoginSubmitting(true);
     try {
-      const response = await api.login(loginEmail, loginPassword);
+      const recaptchaToken = await getRecaptchaLoginToken();
+      const response = await api.login(loginEmail, loginPassword, recaptchaToken);
       localStorage.setItem('projectdocs_token', response.data.token);
       localStorage.setItem('projectdocs_user', JSON.stringify(response.data.user));
       setCurrentUser(response.data.user);
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'No se pudo iniciar sesión.');
+    } finally {
+      setLoginSubmitting(false);
     }
   }
 
@@ -435,13 +569,33 @@ export function App() {
 
   const visibleDocuments = useMemo(() => {
     const term = filter.trim().toLowerCase();
-    const ordered = [...documents].sort((a, b) => documentDateTime(b.created_at) - documentDateTime(a.created_at));
+    const filteredByTask = documentWbsFilter === 'all'
+      ? documents
+      : documents.filter((document) => String(document.wbs_item_id ?? '') === documentWbsFilter);
+    const ordered = [...filteredByTask].sort((a, b) => documentDateTime(b.created_at) - documentDateTime(a.created_at));
     if (!term) return ordered;
 
     return ordered.filter((document) => `${document.title} ${document.document_code ?? ''} ${document.wbs_code ?? ''} ${document.wbs_title ?? ''} ${document.owner_name ?? ''} ${document.created_by_name ?? ''} ${document.status} ${document.storage_provider}`
       .toLowerCase()
       .includes(term));
-  }, [documents, filter]);
+  }, [documents, documentWbsFilter, filter]);
+  const documentFilterItems = useMemo(() => wbs
+    .filter((item) => item.item_type !== 'phase' && item.item_type !== 'milestone')
+    .sort((a, b) => (a.wbs_code ?? '').localeCompare(b.wbs_code ?? '', 'es') || a.title.localeCompare(b.title, 'es')),
+  [wbs]);
+  const documentsByKanbanColumn = useMemo(() => {
+    const grouped = documentKanbanColumns.reduce((accumulator, column) => {
+      accumulator[column.id] = [];
+      return accumulator;
+    }, {} as Record<DocumentKanbanColumnId, DocumentItem[]>);
+
+    visibleDocuments.forEach((document) => {
+      const column = documentKanbanColumns.find((candidate) => (candidate.statuses as readonly string[]).includes(document.status)) ?? documentKanbanColumns[0];
+      grouped[column.id].push(document);
+    });
+
+    return grouped;
+  }, [visibleDocuments]);
 
   const userAvatarByName = useMemo(() => {
     const map = new Map<string, string | null | undefined>();
@@ -588,6 +742,10 @@ export function App() {
   async function handleUpload(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!selectedProjectId) return;
+    if (!canUploadDocuments) {
+      setMessage('No tienes permiso para subir documentos en este proyecto.');
+      return;
+    }
 
     const form = event.currentTarget;
     const formData = new FormData(form);
@@ -778,6 +936,10 @@ export function App() {
   async function handleUpdateDocument(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!selectedProjectId || !selectedDocument) return;
+    if (!canReviewDocuments) {
+      setMessage('No tienes permiso para editar documentos en este proyecto.');
+      return;
+    }
 
     const form = event.currentTarget;
     const formData = new FormData(form);
@@ -802,6 +964,70 @@ export function App() {
       setMessage('Documento actualizado correctamente.');
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'No se pudo actualizar el documento.');
+    }
+  }
+
+  async function handleDocumentStatusChange(document: DocumentItem, status: string) {
+    if (!selectedProjectId || document.status === status) return;
+    if (!canReviewDocuments) {
+      setMessage('No tienes permiso para editar documentos en este proyecto.');
+      return;
+    }
+
+    try {
+      await api.updateDocument(document.id, {
+        title: document.title,
+        document_type: document.document_type ?? null,
+        description: document.description ?? null,
+        status,
+        owner_user_id: document.owner_user_id ?? null,
+        visibility: document.visibility ?? 'project',
+      });
+      const projectDocuments = await api.getDocuments(selectedProjectId);
+      setDocuments(projectDocuments.data);
+      if (selectedItem) {
+        const activityDocumentResponse = await api.getWbsDocuments(selectedItem.id);
+        setActivityDocuments(activityDocumentResponse.data);
+      }
+      setMessage('Estado documental actualizado.');
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'No se pudo actualizar el estado del documento.');
+    }
+  }
+
+  function requestDeleteDocument(document: DocumentItem) {
+    if (!canReviewDocuments) {
+      setMessage('No tienes permiso para eliminar documentos en este proyecto.');
+      return;
+    }
+    setDocumentToDelete(document);
+  }
+
+  async function handleDeleteDocument(document: DocumentItem) {
+    if (!selectedProjectId) return;
+    if (!canReviewDocuments) {
+      setMessage('No tienes permiso para eliminar documentos en este proyecto.');
+      return;
+    }
+    try {
+      await api.deleteDocument(document.id);
+      const projectDocuments = await api.getDocuments(selectedProjectId);
+      setDocuments(projectDocuments.data);
+      if (selectedItem) {
+        const [activityDocumentResponse, historyResponse] = await Promise.all([
+          api.getWbsDocuments(selectedItem.id),
+          api.getWbsHistory(selectedItem.id),
+        ]);
+        setActivityDocuments(activityDocumentResponse.data);
+        setHistory(historyResponse.data);
+      }
+      if (previewDocument?.id === document.id) {
+        setPreviewDocument(null);
+      }
+      setDocumentToDelete(null);
+      setMessage('Documento eliminado correctamente.');
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'No se pudo eliminar el documento.');
     }
   }
 
@@ -921,6 +1147,10 @@ export function App() {
   async function handleCreateRow(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!selectedProjectId) return;
+    if (!canEditWbs) {
+      setMessage('No tienes permiso para crear actividades en este proyecto.');
+      return;
+    }
 
     const form = event.currentTarget;
     const formData = new FormData(form);
@@ -970,12 +1200,20 @@ export function App() {
 
   async function handleStatusChange(item: WbsItem, status: string) {
     if (!selectedProjectId) return;
+    if (!canUpdateProgress) {
+      setMessage('No tienes permiso para actualizar avances en este proyecto.');
+      return;
+    }
     try {
-      await api.updateWbsStatus(item.id, status);
+      const response = await api.updateWbsStatus(item.id, status);
       await loadProject(selectedProjectId);
       const refreshedProjects = await api.getProjects();
       setProjects(refreshedProjects.data);
-      setMessage('Estado actualizado correctamente.');
+      if (response.meta?.schedule_changed) {
+        setMessage('Estado actualizado. Se recalculó en cascada el cronograma por dependencias.');
+      } else {
+        setMessage('Estado actualizado correctamente.');
+      }
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'No se pudo actualizar el estado.');
     }
@@ -984,6 +1222,10 @@ export function App() {
   async function handleUpdateItem(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!selectedProjectId || !selectedItem) return;
+    if (!canEditWbs) {
+      setMessage('No tienes permiso para editar actividades en este proyecto.');
+      return;
+    }
 
     const form = event.currentTarget;
     const formData = new FormData(form);
@@ -1029,6 +1271,10 @@ export function App() {
   async function handleAddActivityComment(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!selectedItem) return;
+    if (!canComment) {
+      setMessage('No tienes permiso para comentar en este proyecto.');
+      return;
+    }
 
     const form = event.currentTarget;
     const formData = new FormData(form);
@@ -1087,9 +1333,9 @@ export function App() {
     });
   }
 
-  function createGanttWorkbook(items: WbsItem[], project: Project | null, currentZoom: 'day' | 'week' | 'month') {
+  function createGanttWorkbook(items: WbsItem[], project: Project | null, currentZoom: 'weeks' | 'months' | 'quarters') {
     const currentTimeline = buildTimeline(items, project, currentZoom);
-    const headers = ['WBS', 'Nombre', 'Responsable', '%', ...currentTimeline.headers];
+    const headers = ['WBS', 'Nombre', 'Responsable', '%', ...currentTimeline.bottomBands.map((b) => b.label)];
     const rows = items.map((item) => {
       const itemStart = item.start_date ? parseDateValue(item.start_date) : null;
       const itemEnd = item.end_date ? parseDateValue(item.end_date) : null;
@@ -1099,10 +1345,10 @@ export function App() {
         item.title,
         item.owner_name ?? '',
         `${Math.round(progress)}%`,
-        ...currentTimeline.headers.map((_, index) => {
+        ...currentTimeline.bottomBands.map((band) => {
           if (!itemStart || !itemEnd) return '';
-          const slotStart = addDays(currentTimeline.start, index * (currentZoom === 'day' ? 1 : currentZoom === 'week' ? 7 : 30));
-          const slotEnd = addDays(slotStart, currentZoom === 'day' ? 0 : currentZoom === 'week' ? 6 : 29);
+          const slotStart = addDays(currentTimeline.start, band.left / currentTimeline.dayWidth);
+          const slotEnd = addDays(slotStart, Math.round(band.width / currentTimeline.dayWidth) - 1);
           return itemStart <= slotEnd && itemEnd >= slotStart ? '■' : '';
         }),
       ];
@@ -1142,24 +1388,25 @@ export function App() {
               <Notice message={message} onDismiss={() => setMessage(null)} />
             </div>
           )}
-          <form className="login-form" onSubmit={handleLogin}>
+          <form className="login-form" onSubmit={handleLogin} autoComplete="off">
             <label>
               Correo
-              <input value={loginEmail} onChange={(event) => setLoginEmail(event.target.value)} type="email" autoComplete="email" />
+              <input value={loginEmail} onChange={(event) => setLoginEmail(event.target.value)} type="email" autoComplete="off" required />
             </label>
             <label>
               Contraseña
-              <input value={loginPassword} onChange={(event) => setLoginPassword(event.target.value)} type="password" autoComplete="current-password" />
+              <input value={loginPassword} onChange={(event) => setLoginPassword(event.target.value)} type="password" autoComplete="new-password" required />
             </label>
-            <button type="submit" className="primary-button">
+            {recaptchaSiteKey ? (
+              <p className="login-recaptcha-note">Protegido por reCAPTCHA.</p>
+            ) : (
+              <p className="login-recaptcha-warning">Configura VITE_RECAPTCHA_SITE_KEY para habilitar el inicio de sesion.</p>
+            )}
+            <button type="submit" className="primary-button" disabled={!recaptchaReady || !recaptchaSiteKey || loginSubmitting}>
               <ShieldCheck size={17} />
-              Ingresar
+              {loginSubmitting ? 'Validando...' : 'Ingresar'}
             </button>
           </form>
-          <div className="login-hint">
-            <strong>Demo</strong>
-            <span>admin@example.com / Admin123!</span>
-          </div>
         </section>
       </main>
     );
@@ -1270,7 +1517,7 @@ export function App() {
         {!workspaceCollapsed && (
           <>
         <h2>Proyectos</h2>
-        <button type="button" className="workspace-add" onClick={() => setProjectOpen(true)} disabled={!canCreateProject}><Plus size={16} /> Agregar al espacio</button>
+        {canCreateProject && <button type="button" className="workspace-add" onClick={() => setProjectOpen(true)}><Plus size={16} /> Agregar al espacio</button>}
         <div className="workspace-tree">
           <span className="tree-title"><ChevronDown size={15} /> Elementos del espacio</span>
           {projects.map((project) => (
@@ -1309,16 +1556,18 @@ export function App() {
               </option>
             ))}
           </select>
-          <button
-            type="button"
-            className="icon-button"
-            onClick={() => setProjectEditOpen(true)}
-            disabled={!selectedProject || !canAdmin}
-            title="Editar datos del proyecto"
-            aria-label="Editar datos del proyecto"
-          >
-            <Pencil size={17} />
-          </button>
+          {canAdmin && (
+            <button
+              type="button"
+              className="icon-button"
+              onClick={() => setProjectEditOpen(true)}
+              disabled={!selectedProject}
+              title="Editar datos del proyecto"
+              aria-label="Editar datos del proyecto"
+            >
+              <Pencil size={17} />
+            </button>
+          )}
         </div>
       </section>
 
@@ -1362,9 +1611,9 @@ export function App() {
           </div>
           {(viewMode === 'gantt' || viewMode === 'progress') && (
             <div className="segmented">
-              {(['day', 'week', 'month'] as const).map((option) => (
+              {(['weeks', 'months', 'quarters'] as const).map((option) => (
                 <button key={option} type="button" className={zoom === option ? 'active' : ''} onClick={() => setZoom(option)}>
-                  {option === 'day' ? 'Día' : option === 'week' ? 'Semana' : 'Mes'}
+                  {option === 'weeks' ? 'Semanas' : option === 'months' ? 'Meses' : 'Trimestres'}
                 </button>
               ))}
             </div>
@@ -1373,8 +1622,8 @@ export function App() {
             {(viewMode === 'sheet' || viewMode === 'gantt') && (
               <button type="button" className="primary-button export-button" onClick={exportToExcel}><FileText size={16} /> Exportar Excel</button>
             )}
-            {viewMode === 'documents' && (
-              <button type="button" className="primary-button" onClick={() => setUploadOpen(true)} disabled={!canUploadDocuments}>
+            {viewMode === 'documents' && canUploadDocuments && (
+              <button type="button" className="primary-button" onClick={() => setUploadOpen(true)}>
                 <UploadCloud size={16} /> Subir archivo
               </button>
             )}
@@ -1430,18 +1679,21 @@ export function App() {
                   {item.owner_name ?? '-'}
                 </span>
                 <span>
-                  <select
-                    className={`status-select status-${item.status}`}
-                    value={item.status}
-                    disabled={!canUpdateProgress}
-                    onClick={(event) => event.stopPropagation()}
-                    onChange={(event) => handleStatusChange(item, event.target.value)}
-                    aria-label={`Estado de ${item.title}`}
-                  >
-                    {statusOptions.map((status) => (
-                      <option key={status} value={status}>{statusLabel[status]}</option>
-                    ))}
-                  </select>
+                  {canUpdateProgress ? (
+                    <select
+                      className={`status-select status-${item.status}`}
+                      value={item.status}
+                      onClick={(event) => event.stopPropagation()}
+                      onChange={(event) => handleStatusChange(item, event.target.value)}
+                      aria-label={`Estado de ${item.title}`}
+                    >
+                      {statusOptions.map((status) => (
+                        <option key={status} value={status}>{statusLabel[status]}</option>
+                      ))}
+                    </select>
+                  ) : (
+                    <GanttStatusPill status={item.status} />
+                  )}
                 </span>
                 <span className="dependency-cell">{dependencyReferenceText(item.id, dependencies, wbs)}</span>
                 <span>{formatDate(item.start_date)}</span>
@@ -1450,22 +1702,24 @@ export function App() {
                 <span><SchedulePill item={item} /></span>
                 <span>{documents.filter((document) => Number(document.wbs_item_id) === Number(item.id)).length}</span>
                 <span>
-                  <button
-                    type="button"
-                    className="row-edit-button"
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      openItemEditor(item);
-                    }}
-                    aria-label={`Editar ${item.title}`}
-                    title="Editar fila"
-                  >
-                    <Pencil size={15} />
-                  </button>
+                  {canEditWbs && (
+                    <button
+                      type="button"
+                      className="row-edit-button"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        openItemEditor(item);
+                      }}
+                      aria-label={`Editar ${item.title}`}
+                      title="Editar fila"
+                    >
+                      <Pencil size={15} />
+                    </button>
+                  )}
                 </span>
               </div>
             ))}
-            <button type="button" className="sheet-add-row" onClick={openCreateRowModal} disabled={!canEditWbs}><Plus size={16} /> Nueva fila</button>
+            {canEditWbs && <button type="button" className="sheet-add-row" onClick={openCreateRowModal}><Plus size={16} /> Nueva fila</button>}
           </div>
         ) : viewMode === 'progress' ? (
           <div className="progress-view">
@@ -1484,8 +1738,6 @@ export function App() {
               className="progress-gantt-layout"
               style={{
                 '--timeline-width': `${timeline.width}px`,
-                '--timeline-column-width': `${timeline.columnWidth}px`,
-                '--columns': timeline.headers.length,
               } as React.CSSProperties}
             >
               <div className="progress-gantt-table">
@@ -1540,20 +1792,19 @@ export function App() {
               </div>
               <div className="progress-timeline">
                 <div className="progress-timeline-head">
-                  <div className="progress-month-row" style={{ width: `${timeline.headers.length * timeline.columnWidth}px` }}>
-                    {timelineMonthBands(timeline).map((band) => (
-                      <span key={`${band.label}-${band.left}`} style={{ left: `${band.left}px`, width: `${band.width}px` }}>
+                  <div className="progress-month-row" style={{ width: `${timeline.width}px`, position: 'relative', height: '28px' }}>
+                    {timeline.topBands.map((band) => (
+                      <span key={band.key} style={{ position: 'absolute', left: `${band.left}px`, width: `${band.width}px`, height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', borderRight: '1px solid #e2e8f0', color: '#475569', fontSize: '12px', fontWeight: 600 }}>
                         {band.label}
                       </span>
                     ))}
                   </div>
-                  <div className="progress-date-row">
-                    {timeline.headers.map((header) => <span key={header}>{header}</span>)}
+                  <div className="progress-date-row" style={{ position: 'relative', height: '28px' }}>
+                    {timeline.bottomBands.map((band) => <span key={band.key} style={{ position: 'absolute', left: `${band.left}px`, width: `${band.width}px`, height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', borderRight: '1px solid #e2e8f0', color: '#64748b', fontSize: '11px' }}>{band.label}</span>)}
                   </div>
                 </div>
                 <span className="progress-today-line" style={todayLineStyle(timeline)}>
                   <b>Hoy</b>
-                  <em>{timelineHeaderLabel(startOfDay(new Date()), 'day')}</em>
                 </span>
                 <span className="progress-project-end-line" style={projectEndLineStyle(selectedProject, timeline)}>
                   <b>Fin de proyecto</b>
@@ -1603,136 +1854,192 @@ export function App() {
                 <h2>Documentos del proyecto</h2>
                 <span>{selectedProject?.code} · {documents.length} documentos asociados</span>
               </div>
+              <label className="documents-wbs-filter">
+                Filtrar por tarea
+                <select value={documentWbsFilter} onChange={(event) => setDocumentWbsFilter(event.target.value)}>
+                  <option value="all">Ver Todas las Tareas</option>
+                  {documentFilterItems.map((item) => (
+                    <option key={item.id} value={String(item.id)}>
+                      {item.wbs_code ? `${item.wbs_code} - ${item.title}` : item.title}
+                    </option>
+                  ))}
+                </select>
+              </label>
             </div>
-            <div className="documents-table">
-              <div className="documents-row documents-columns">
-                <span>#</span>
-                <span>Tipo</span>
-                <span>Documento</span>
-                <span>Actividad WBS</span>
-                <span>Estado</span>
-                <span>Responsable</span>
-                <span>Cargado por</span>
-                <span>Fecha registro</span>
-                <span>Storage</span>
-                <span />
-              </div>
-              {visibleDocuments.map((document, index) => (
-                <div className="documents-row" key={document.id}>
-                  <span className="row-number">{index + 1}</span>
-                  <span><FileTypeIcon document={document} /></span>
-                  <span>{document.title}</span>
-                  <span>{document.wbs_code ? `${document.wbs_code} ${document.wbs_title ?? ''}` : 'Proyecto'}</span>
-                  <span><DocumentStatus status={document.status} /></span>
-                  <span className="owner-cell">
-                    <UserAvatar name={document.owner_name ?? '-'} avatarUrl={avatarForName(document.owner_name, userAvatarByName)} />
-                    {document.owner_name ?? '-'}
-                  </span>
-                  <span className="owner-cell">
-                    <UserAvatar name={document.created_by_name ?? '-'} avatarUrl={avatarForName(document.created_by_name, userAvatarByName)} />
-                    {document.created_by_name ?? '-'}
-                  </span>
-                  <span>{formatIsoDate(document.created_at ?? '')}</span>
-                  <span>{document.storage_provider}</span>
-                  <span>
-                    <select
-                      className="doc-actions-menu"
-                      defaultValue=""
-                      aria-label={`Acciones para ${document.title}`}
-                      onChange={(event) => {
-                        const action = event.target.value;
-                        event.currentTarget.value = '';
-                        if (action === 'edit') {
-                          setSelectedDocument(document);
-                          setDocumentEditOpen(true);
-                        }
-                        if (action === 'open') {
-                          window.open(documentOpenUrl(document.id), '_blank', 'noopener,noreferrer');
-                        }
-                      }}
-                    >
-                      <option value="">Acciones</option>
-                      <option value="edit">Editar</option>
-                      <option value="open">Abrir archivo</option>
-                    </select>
-                  </span>
-                </div>
-              ))}
-              {visibleDocuments.length === 0 && <div className="empty-documents">No se encontraron documentos con ese criterio.</div>}
+            <div className="documents-kanban" aria-label="Tablero Kanban de documentos">
+              {documentKanbanColumns.map((column) => {
+                const columnDocuments = documentsByKanbanColumn[column.id];
+                return (
+                  <section className={`documents-kanban-column documents-kanban-column-${column.accent}`} key={column.id}>
+                    <div className="documents-kanban-column-head">
+                      <div>
+                        <h3>{column.title}</h3>
+                        <span>{column.caption}</span>
+                      </div>
+                      <strong className="documents-kanban-count">{columnDocuments.length}</strong>
+                    </div>
+                    <div className="documents-kanban-lane">
+                      {columnDocuments.map((document) => (
+                        <DocumentKanbanCard
+                          key={document.id}
+                          document={document}
+                          canReviewDocuments={canReviewDocuments}
+                          userAvatarByName={userAvatarByName}
+                          onStatusChange={handleDocumentStatusChange}
+                          onPreview={setPreviewDocument}
+                          onEdit={(targetDocument) => {
+                            setSelectedDocument(targetDocument);
+                            setDocumentEditOpen(true);
+                          }}
+                          onDelete={requestDeleteDocument}
+                        />
+                      ))}
+                      {columnDocuments.length === 0 && <div className="documents-kanban-empty">Sin documentos</div>}
+                    </div>
+                  </section>
+                );
+              })}
             </div>
+            {visibleDocuments.length === 0 && <div className="empty-documents documents-kanban-search-empty">No se encontraron documentos con ese criterio.</div>}
           </div>
         ) : (
-          <div className="gantt-layout">
-            <div className="gantt-table">
-              <div className="gantt-head grid-row">
-                <span>#</span>
-                <span>WBS</span>
-                <span>Nombre</span>
-                <span>Responsable</span>
-                <span>%</span>
-                <span>Estado</span>
+          <div className="gantt-layout jira-gantt-layout" style={{ display: 'flex', width: '100%', flex: 1, overflow: 'hidden', borderTop: '1px solid #e2e8f0' }}>
+            <div className="gantt-table-pane" style={{ width: `${ganttSidebarWidth}px`, minWidth: '250px', flexShrink: 0, overflowX: 'auto', overflowY: 'hidden', backgroundColor: '#fff', borderRight: '1px solid #e2e8f0' }}>
+              <div className="gantt-table">
+                <div className="gantt-head grid-row">
+                  <span>#</span>
+                  <span>WBS</span>
+                  <span>Nombre</span>
+                  <span>Responsable</span>
+                  <span>%</span>
+                  <span>Estado</span>
+                </div>
+                {visibleItems.map((item, index) => (
+                  <button
+                    type="button"
+                    key={item.id}
+                    className={`grid-row gantt-row ${selectedItem?.id === item.id ? 'selected' : ''}`}
+                    onClick={() => canEditWbs ? openItemEditor(item) : setSelectedItem(item)}
+                  >
+                    <span className="row-number">{index + 1}</span>
+                    <span className="wbs-cell" style={{ paddingLeft: item.level * 18 }}>
+                      {item.hasChildren && (
+                        <span
+                          className="tree-toggle"
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            toggleExpanded(item.id);
+                          }}
+                        >
+                          {expanded.has(item.id) ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                        </span>
+                      )}
+                      {item.wbs_code}
+                    </span>
+                    <span className="title-cell">{item.title}</span>
+                    <span className="owner-cell">
+                      <UserAvatar name={item.owner_name ?? '-'} avatarUrl={item.owner_avatar_url ?? null} />
+                      {item.owner_name ?? '-'}
+                    </span>
+                    <span>{Math.round(Number(item.progress_percent))}%</span>
+                    <span><GanttStatusPill status={item.status} /></span>
+                  </button>
+                ))}
               </div>
-              {visibleItems.map((item, index) => (
-                <button
-                  type="button"
-                  key={item.id}
-                  className={`grid-row gantt-row ${selectedItem?.id === item.id ? 'selected' : ''}`}
-                  onClick={() => openItemEditor(item)}
-                >
-                  <span className="row-number">{index + 1}</span>
-                  <span className="wbs-cell" style={{ paddingLeft: item.level * 18 }}>
-                    {item.hasChildren && (
-                      <span
-                        className="tree-toggle"
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          toggleExpanded(item.id);
-                        }}
-                      >
-                        {expanded.has(item.id) ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                      </span>
-                    )}
-                    {item.wbs_code}
-                  </span>
-                  <span className="title-cell">{item.title}</span>
-                  <span className="owner-cell">
-                    <UserAvatar name={item.owner_name ?? '-'} avatarUrl={item.owner_avatar_url ?? null} />
-                    {item.owner_name ?? '-'}
-                  </span>
-                  <span>{Math.round(Number(item.progress_percent))}%</span>
-                  <span><GanttStatusPill status={item.status} /></span>
-                </button>
-              ))}
             </div>
 
             <div
-              className="timeline"
-              style={{
-                '--columns': timeline.headers.length,
-                '--timeline-width': `${timeline.width}px`,
-                '--timeline-column-width': `${timeline.columnWidth}px`,
-              } as React.CSSProperties}
+              className="gantt-resizer"
+              style={{ width: '4px', cursor: 'col-resize', backgroundColor: '#cbd5e1', zIndex: 10 }}
+              onMouseDown={(e) => {
+                e.preventDefault();
+                isResizingRef.current = true;
+                document.body.style.cursor = 'col-resize';
+              }}
+            />
+
+            <div
+              className="timeline-pane"
+              style={{ flex: 1, overflowX: 'auto', overflowY: 'auto', backgroundColor: '#f8fafc', position: 'relative' }}
             >
-              <div className="timeline-head">
-                {timeline.headers.map((header) => (
-                  <span key={header}>{header}</span>
-                ))}
+              <div className="timeline-wrapper" style={{ width: `${timeline.width}px`, position: 'relative' }}>
+                <div className="timeline-head-jira" style={{ height: '56px', borderBottom: '1px solid #e2e8f0', position: 'sticky', top: 0, backgroundColor: '#fff', zIndex: 5 }}>
+                  <div className="timeline-band-top" style={{ height: '28px', position: 'relative', borderBottom: '1px solid #e2e8f0' }}>
+                    {timeline.topBands.map((band) => (
+                      <span key={band.key} style={{ position: 'absolute', left: `${band.left}px`, width: `${band.width}px`, height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '12px', fontWeight: 600, color: '#475569', borderRight: '1px solid #e2e8f0' }}>{band.label}</span>
+                    ))}
+                  </div>
+                  <div className="timeline-band-bottom" style={{ height: '28px', position: 'relative' }}>
+                    {timeline.bottomBands.map((band) => (
+                      <span key={band.key} style={{ position: 'absolute', left: `${band.left}px`, width: `${band.width}px`, height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '11px', color: '#64748b', borderRight: '1px solid #e2e8f0' }}>{band.label}</span>
+                    ))}
+                  </div>
+                </div>
+                <span
+                  className="gantt-timeline-marker gantt-timeline-marker-today"
+                  style={timelineDateMarkerStyle(startOfDay(new Date()), timeline)}
+                  aria-hidden="true"
+                >
+                  <b>Hoy</b>
+                </span>
+                <span
+                  className="gantt-timeline-marker gantt-timeline-marker-project-end"
+                  style={projectEndLineStyle(selectedProject, timeline)}
+                  aria-hidden="true"
+                >
+                  <b>Fin de Proyecto</b>
+                </span>
+                <div className="timeline-body-jira" style={{ position: 'relative' }}>
+                  {visibleItems.map((item) => (
+                    <button type="button" key={item.id} className="timeline-row-jira" style={{ height: '37px', width: '100%', position: 'relative', display: 'block', borderBottom: '1px solid #e2e8f0', background: 'transparent', borderLeft: 'none', borderRight: 'none', borderTop: 'none', cursor: 'pointer', padding: 0 }} onClick={() => canEditWbs ? openItemEditor(item) : setSelectedItem(item)}>
+                      <span
+                        className={`bar bar-${item.status} type-${item.item_type}`}
+                        style={{ ...barStyle(item, timeline), position: 'absolute', top: '8px', height: '20px', borderRadius: '4px', minWidth: '4px' }}
+                        title={`${item.title}\n${formatDate(item.start_date)} - ${formatDate(item.end_date)}`}
+                      >
+                        <i style={{ width: `${Math.min(100, Number(item.progress_percent))}%`, height: '100%', display: 'block', borderRadius: '4px', backgroundColor: 'rgba(0,0,0,0.2)' }} />
+                      </span>
+                    </button>
+                  ))}
+                </div>
               </div>
-              {visibleItems.map((item) => (
-                <button type="button" key={item.id} className="timeline-row" onClick={() => openItemEditor(item)}>
-                  <span
-                    className={`bar bar-${item.status} type-${item.item_type}`}
-                    style={barStyle(item, timeline)}
-                    title={`${item.title} ${formatDate(item.start_date)} - ${formatDate(item.end_date)}`}
-                  >
-                    <i style={{ width: `${Math.min(100, Number(item.progress_percent))}%` }} />
-                  </span>
-                </button>
-              ))}
             </div>
           </div>
         )}
       </section>
+
+      {previewDocument && (
+        <DocumentPreviewModal
+          document={previewDocument}
+          onClose={() => setPreviewDocument(null)}
+        />
+      )}
+
+      {documentToDelete && (
+        <div className="modal-backdrop confirm-backdrop document-delete-backdrop" role="presentation" onClick={() => setDocumentToDelete(null)}>
+          <div className="confirm-modal document-delete-modal" role="dialog" aria-modal="true" aria-label="Confirmar eliminacion de documento" onClick={(event) => event.stopPropagation()}>
+            <header>
+              <span className="modal-title-icon danger-icon"><Trash2 size={22} /></span>
+              <div>
+                <h2>Eliminar documento</h2>
+                <p>Esta accion quitara el documento del tablero y del historial visible del proyecto.</p>
+              </div>
+            </header>
+            <div className="confirm-copy">
+              <span>Documento seleccionado</span>
+              <strong>{documentToDelete.title}</strong>
+              <b>{documentToDelete.document_code ?? 'Sin codigo documental'}</b>
+            </div>
+            <footer>
+              <button type="button" onClick={() => setDocumentToDelete(null)}>Cancelar</button>
+              <button type="button" className="danger-button" onClick={() => handleDeleteDocument(documentToDelete)}>
+                <Trash2 size={16} />
+                Eliminar
+              </button>
+            </footer>
+          </div>
+        </div>
+      )}
 
       {editOpen && selectedItem && (
         <div className="modal-backdrop" role="presentation" onClick={() => setEditOpen(false)}>
@@ -1929,7 +2236,8 @@ export function App() {
                   ))}
                 </section>
 
-                <form className="quick-upload" onSubmit={handleUpload}>
+                {canUploadDocuments && (
+                  <form className="quick-upload" onSubmit={handleUpload}>
                   <div className="document-upload-section-head compact-upload-head">
                     <span><UploadCloud size={18} /></span>
                     <div>
@@ -1984,8 +2292,9 @@ export function App() {
                     </div>
                   )}
                   <label>Comentario<textarea name="change_comment" rows={2} placeholder="Agrega un comentario (opcional)..." /></label>
-                  <button type="submit" className="primary-button" disabled={!canUploadDocuments}><UploadCloud size={17} /> Subir y vincular</button>
-                </form>
+                  <button type="submit" className="primary-button"><UploadCloud size={17} /> Subir y vincular</button>
+                  </form>
+                )}
 
                 <section className="activity-panel">
                   <div className="section-head">
@@ -1999,7 +2308,7 @@ export function App() {
                       </button>
                     ))}
                   </div>
-                  {activityTab === 'comments' && (
+                  {activityTab === 'comments' && canComment && (
                     <form className="activity-comment" onSubmit={handleAddActivityComment}>
                       <textarea name="comment" rows={3} placeholder="Agregar un comentario..." />
                       <button type="submit">Comentar</button>
@@ -2024,13 +2333,13 @@ export function App() {
             </div>
             <footer>
               <button type="button" onClick={() => setEditOpen(false)}>Cancelar</button>
-              <button type="submit" form="edit-activity-form" className="primary-button" disabled={!canEditWbs}><FileText size={17} /> Guardar cambios</button>
+              {canEditWbs && <button type="submit" form="edit-activity-form" className="primary-button"><FileText size={17} /> Guardar cambios</button>}
             </footer>
           </div>
         </div>
       )}
 
-      {uploadOpen && (
+      {uploadOpen && canUploadDocuments && (
         <div className="modal-backdrop document-upload-backdrop" role="presentation" onClick={() => { setUploadOpen(false); setUploadFileMeta(null); }}>
           <form className="upload-modal document-upload-modal" onSubmit={handleUpload} onClick={(event) => event.stopPropagation()}>
             <header className="document-upload-header">
@@ -2143,7 +2452,7 @@ export function App() {
 
             <footer className="document-upload-footer">
               <button type="button" onClick={() => { setUploadOpen(false); setUploadFileMeta(null); }}>Cancelar</button>
-              <button type="submit" className="primary-button" disabled={!canUploadDocuments}>
+              <button type="submit" className="primary-button">
                 <UploadCloud size={17} />
                 Subir documento
               </button>
@@ -2382,7 +2691,7 @@ export function App() {
         </div>
       )}
 
-      {projectEditOpen && selectedProject && (
+      {projectEditOpen && selectedProject && canAdmin && (
         <div className="modal-backdrop" role="presentation" onClick={() => setProjectEditOpen(false)}>
           <form className="upload-modal project-edit-modal" onSubmit={handleUpdateProject} onClick={(event) => event.stopPropagation()}>
             <header className="edit-modal-header">
@@ -2477,7 +2786,7 @@ export function App() {
         </div>
       )}
 
-      {documentEditOpen && selectedDocument && (
+      {documentEditOpen && selectedDocument && canReviewDocuments && (
         <div className="modal-backdrop" role="presentation" onClick={() => { setDocumentEditOpen(false); setSelectedDocument(null); }}>
           <form className="upload-modal project-edit-modal" onSubmit={handleUpdateDocument} onClick={(event) => event.stopPropagation()}>
             <header className="edit-modal-header">
@@ -3827,6 +4136,127 @@ function DocumentStatus({ status }: { status: string }) {
   return <span className={`doc-status doc-status-${status}`}>{documentStatusLabel(status)}</span>;
 }
 
+function DocumentKanbanCard({
+  document,
+  canReviewDocuments,
+  userAvatarByName,
+  onStatusChange,
+  onPreview,
+  onEdit,
+  onDelete,
+}: {
+  document: DocumentItem;
+  canReviewDocuments: boolean;
+  userAvatarByName: Map<string, string | null | undefined>;
+  onStatusChange: (document: DocumentItem, status: string) => void;
+  onPreview: (document: DocumentItem) => void;
+  onEdit: (document: DocumentItem) => void;
+  onDelete: (document: DocumentItem) => void;
+}) {
+  return (
+    <article className="document-kanban-card">
+      <div className="document-card-top">
+        <FileTypeIcon document={document} />
+        <DocumentStatus status={document.status} />
+      </div>
+      <div className="document-card-title">
+        <strong>{document.title}</strong>
+        <span>{document.wbs_code ? `${document.wbs_code} ${document.wbs_title ?? ''}` : 'Proyecto'}</span>
+      </div>
+      <div className="document-card-meta">
+        <span>{document.document_code ?? document.storage_provider}</span>
+        <span>{document.visibility === 'client' ? 'Cliente' : 'Proyecto'}</span>
+      </div>
+      <div className="document-card-owner">
+        <UserAvatar name={document.owner_name ?? '-'} avatarUrl={avatarForName(document.owner_name, userAvatarByName)} />
+        <div>
+          <small>Responsable</small>
+          <span>{document.owner_name ?? '-'}</span>
+        </div>
+      </div>
+      <div className="document-card-date">
+        <CalendarDays size={14} />
+        <span>Ultima modificacion: {formatIsoDate(document.updated_at ?? document.created_at ?? '')}</span>
+      </div>
+      <div className="document-card-actions">
+        {canReviewDocuments && (
+          <select
+            className="document-card-status-select"
+            value={documentStatusOptions.includes(document.status) ? document.status : ''}
+            aria-label={`Cambiar estado de ${document.title}`}
+            onChange={(event) => onStatusChange(document, event.target.value)}
+          >
+            {!documentStatusOptions.includes(document.status) && (
+              <option value="" disabled>{documentStatusLabel(document.status)}</option>
+            )}
+            {documentStatusOptions.map((status) => (
+              <option key={status} value={status}>{documentStatusLabel(status)}</option>
+            ))}
+          </select>
+        )}
+        <button
+          type="button"
+          className="document-card-open"
+          onClick={() => onPreview(document)}
+        >
+          <ExternalLink size={14} />
+          Abrir
+        </button>
+        {canReviewDocuments && (
+          <button
+            type="button"
+            className="document-card-edit"
+            aria-label={`Editar ${document.title}`}
+            onClick={() => onEdit(document)}
+          >
+            <Pencil size={14} />
+          </button>
+        )}
+        {canReviewDocuments && (
+          <button
+            type="button"
+            className="document-card-delete"
+            aria-label={`Eliminar ${document.title}`}
+            onClick={() => onDelete(document)}
+          >
+            <Trash2 size={14} />
+          </button>
+        )}
+      </div>
+    </article>
+  );
+}
+
+function DocumentPreviewModal({ document, onClose }: { document: DocumentItem; onClose: () => void }) {
+  const previewUrl = document.web_url?.trim() || documentOpenUrl(document.id);
+
+  return (
+    <div className="modal-backdrop document-preview-backdrop" role="presentation" onClick={onClose}>
+      <section className="document-preview-modal" role="dialog" aria-modal="true" aria-label={`Previsualizacion de ${document.title}`} onClick={(event) => event.stopPropagation()}>
+        <header className="document-preview-head">
+          <div>
+            <FileTypeIcon document={document} />
+            <div>
+              <h2>{document.title}</h2>
+              <span>{document.wbs_code ? `${document.wbs_code} ${document.wbs_title ?? ''}` : 'Documento del proyecto'}</span>
+            </div>
+          </div>
+          <button type="button" className="modal-close" onClick={onClose} aria-label="Cerrar previsualizacion">
+            <X size={20} />
+          </button>
+        </header>
+        <div className="document-preview-frame-shell">
+          <iframe
+            src={previewUrl}
+            title={`Previsualizacion de ${document.title}`}
+            className="document-preview-frame"
+          />
+        </div>
+      </section>
+    </div>
+  );
+}
+
 function FileTypeIcon({ document }: { document: DocumentItem }) {
   const type = documentFileType(document);
   return (
@@ -3875,10 +4305,7 @@ function StatusBadge({ status }: { status: string }) {
 function roleLabel(role: string) {
   return {
     admin_global: 'Admin global',
-    admin_project: 'Admin proyecto',
     project_manager: 'Jefe de proyecto',
-    activity_owner: 'Responsable',
-    document_reviewer: 'Revisor documental',
     viewer: 'Visualizador',
     external_client: 'Cliente externo',
   }[role] ?? role;
@@ -4555,7 +4982,9 @@ function Info({ label, value }: { label: string; value: string }) {
   );
 }
 
-function buildTimeline(items: WbsItem[], project: Project | null, zoom: 'day' | 'week' | 'month') {
+type TimeBand = { label: string; left: number; width: number; key: string };
+
+function buildTimeline(items: WbsItem[], project: Project | null, zoom: 'weeks' | 'months' | 'quarters') {
   const dates = [
     ...items.flatMap((item) => [item.start_date, item.end_date, item.baseline_start_date, item.baseline_end_date]),
     project?.start_date,
@@ -4567,66 +4996,108 @@ function buildTimeline(items: WbsItem[], project: Project | null, zoom: 'day' | 
     .map((date) => parseLocalDate(String(date)))
     .filter((date): date is Date => Boolean(date));
 
-  const start = dates.length ? new Date(Math.min(...dates.map(Number))) : new Date();
+  let start = dates.length ? new Date(Math.min(...dates.map(Number))) : new Date();
+
+  if (zoom === 'weeks') {
+    const day = start.getDay();
+    const diff = start.getDate() - day + (day === 0 ? -6 : 1);
+    start.setDate(diff);
+  } else if (zoom === 'months') {
+    start = new Date(start.getFullYear(), start.getMonth(), 1);
+  } else if (zoom === 'quarters') {
+    const q = Math.floor(start.getMonth() / 3);
+    start = new Date(start.getFullYear(), q * 3, 1);
+  }
+
   const rawEnd = dates.length ? new Date(Math.max(...dates.map(Number))) : new Date();
-  const minimumVisibleDays = zoom === 'day' ? 14 : zoom === 'week' ? 42 : 180;
+  const minimumVisibleDays = zoom === 'weeks' ? 42 : zoom === 'months' ? 180 : 365;
   const end = addDays(start, Math.max(differenceInDays(start, rawEnd), minimumVisibleDays - 1));
   const totalDays = Math.max(1, differenceInDays(start, end) + 1);
-  const step = zoom === 'day' ? 1 : zoom === 'week' ? 7 : 30;
-  const dayWidth = zoom === 'day' ? 34 : zoom === 'week' ? 18 : 7;
-  const columnWidth = step * dayWidth;
-  const width = Math.max(760, totalDays * dayWidth);
-  const headers: string[] = [];
-  for (let index = 0; index < totalDays; index += step) {
-    const current = addDays(start, index);
-    headers.push(timelineHeaderLabel(current, zoom));
-  }
 
-  return { start, totalDays, headers, dayWidth, columnWidth, width };
-}
+  const dayWidth = zoom === 'weeks' ? 34 : zoom === 'months' ? 8 : 2;
+  const width = totalDays * dayWidth;
 
-function timelineHeaderLabel(date: Date, zoom: 'day' | 'week' | 'month') {
-  if (zoom === 'month') {
-    return date.toLocaleDateString('es-PE', { month: 'short', year: 'numeric' });
-  }
+  const topBands: TimeBand[] = [];
+  const bottomBands: TimeBand[] = [];
 
-  return date.toLocaleDateString('es-PE', { day: '2-digit', month: 'short' });
-}
-
-function timelineMonthBands(timeline: ReturnType<typeof buildTimeline>) {
-  const bands: Array<{ label: string; left: number; width: number }> = [];
   let cursor = 0;
+  const monthShort = (m: number) => ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic'][m];
+  const monthLong = (m: number) => ['Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio', 'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre'][m];
 
-  while (cursor < timeline.totalDays) {
-    const current = addDays(timeline.start, cursor);
-    const month = current.getMonth();
-    const year = current.getFullYear();
-    let length = 0;
-    while (cursor + length < timeline.totalDays) {
-      const date = addDays(timeline.start, cursor + length);
-      if (date.getMonth() !== month || date.getFullYear() !== year) break;
-      length += 1;
+  if (zoom === 'weeks') {
+    while (cursor < totalDays) {
+      const current = addDays(start, cursor);
+      const weekLabel = `Semana del ${current.getDate()} ${monthShort(current.getMonth())}`;
+      topBands.push({ label: weekLabel, left: cursor * dayWidth, width: 7 * dayWidth, key: `w-${cursor}` });
+      for (let i = 0; i < 7 && cursor + i < totalDays; i++) {
+        const d = addDays(start, cursor + i);
+        bottomBands.push({ label: String(d.getDate()).padStart(2, '0'), left: (cursor + i) * dayWidth, width: dayWidth, key: `d-${cursor + i}` });
+      }
+      cursor += 7;
+    }
+  } else if (zoom === 'months') {
+    while (cursor < totalDays) {
+      const current = addDays(start, cursor);
+      const m = current.getMonth();
+      const y = current.getFullYear();
+      let daysInMonth = 0;
+      while (cursor + daysInMonth < totalDays) {
+        const d = addDays(start, cursor + daysInMonth);
+        if (d.getMonth() !== m || d.getFullYear() !== y) break;
+        daysInMonth++;
+      }
+      topBands.push({ label: `${monthLong(m)} ${y}`, left: cursor * dayWidth, width: daysInMonth * dayWidth, key: `m-${y}-${m}` });
+      cursor += daysInMonth;
     }
 
-    bands.push({
-      label: current.toLocaleDateString('es-PE', { month: 'long', year: 'numeric' }),
-      left: cursor * timeline.dayWidth,
-      width: Math.max(48, length * timeline.dayWidth),
-    });
-    cursor += length;
+    let weekCursor = 0;
+    while (weekCursor < totalDays) {
+      const currentWeek = addDays(start, weekCursor);
+      const daysLeft = Math.min(7, totalDays - weekCursor);
+      bottomBands.push({
+        label: `${currentWeek.getDate()} ${monthShort(currentWeek.getMonth())}`,
+        left: weekCursor * dayWidth,
+        width: daysLeft * dayWidth,
+        key: `bw-${weekCursor}`
+      });
+      weekCursor += 7;
+    }
+  } else if (zoom === 'quarters') {
+    while (cursor < totalDays) {
+      const current = addDays(start, cursor);
+      const q = Math.floor(current.getMonth() / 3);
+      const y = current.getFullYear();
+      let daysInQuarter = 0;
+      while (cursor + daysInQuarter < totalDays) {
+        const d = addDays(start, cursor + daysInQuarter);
+        if (Math.floor(d.getMonth() / 3) !== q || d.getFullYear() !== y) break;
+        daysInQuarter++;
+      }
+      topBands.push({ label: `Q${q + 1} ${y}`, left: cursor * dayWidth, width: daysInQuarter * dayWidth, key: `q-${y}-${q}` });
+      cursor += daysInQuarter;
+    }
+
+    let monthCursor = 0;
+    while (monthCursor < totalDays) {
+      const currentMonth = addDays(start, monthCursor);
+      const m = currentMonth.getMonth();
+      const y = currentMonth.getFullYear();
+      let daysInMonth = 0;
+      while (monthCursor + daysInMonth < totalDays) {
+        const d = addDays(start, monthCursor + daysInMonth);
+        if (d.getMonth() !== m || d.getFullYear() !== y) break;
+        daysInMonth++;
+      }
+      bottomBands.push({ label: monthShort(m), left: monthCursor * dayWidth, width: daysInMonth * dayWidth, key: `bm-${y}-${m}` });
+      monthCursor += daysInMonth;
+    }
   }
 
-  return bands;
+  return { start, totalDays, dayWidth, width, zoom, topBands, bottomBands };
 }
 
 function todayLineStyle(timeline: ReturnType<typeof buildTimeline>): React.CSSProperties {
-  const today = startOfDay(new Date());
-  const offset = differenceInDays(timeline.start, today);
-  if (offset < 0 || offset > timeline.totalDays) {
-    return { display: 'none' };
-  }
-
-  return { left: `${offset * timeline.dayWidth}px` };
+  return timelineDateMarkerStyle(startOfDay(new Date()), timeline);
 }
 
 function projectEndLineStyle(project: Project | null, timeline: ReturnType<typeof buildTimeline>): React.CSSProperties {
@@ -4639,7 +5110,11 @@ function projectEndLineStyle(project: Project | null, timeline: ReturnType<typeo
     return { display: 'none' };
   }
 
-  const offset = differenceInDays(timeline.start, end);
+  return timelineDateMarkerStyle(end, timeline);
+}
+
+function timelineDateMarkerStyle(date: Date, timeline: ReturnType<typeof buildTimeline>): React.CSSProperties {
+  const offset = differenceInDays(timeline.start, startOfDay(date));
   if (offset < 0 || offset > timeline.totalDays) {
     return { display: 'none' };
   }

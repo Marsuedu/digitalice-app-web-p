@@ -99,6 +99,11 @@ final class WbsRepository
         ) > 0;
         $createdItem = $this->find($itemId) ?? [];
         $this->insertCreationAuditLog($createdItem, $this->nullableInt($data['created_by'] ?? null));
+        $this->recalculateSingleItemFromDependencies(
+            $itemId,
+            $this->nullableInt($data['created_by'] ?? null),
+            'Reprogramación por dependencia inicial',
+        );
         $this->recalculateAncestors($parentId);
         $this->recalculateProjectDates($projectId);
         $newProjectEnd = $this->projectEndDate($projectId);
@@ -201,6 +206,8 @@ final class WbsRepository
             'priority' => $data['priority'] ?? $current['priority'],
             'acceptance_criteria' => $this->nullable($data['acceptance_criteria'] ?? $current['acceptance_criteria'] ?? null),
         ];
+        $datesChanged = (string) ($current['start_date'] ?? '') !== (string) ($next['start_date'] ?? '')
+            || (string) ($current['end_date'] ?? '') !== (string) ($next['end_date'] ?? '');
 
         $statement = $this->pdo->prepare(
             "UPDATE wbs_items
@@ -233,17 +240,24 @@ final class WbsRepository
         if ($comment !== null && trim($comment) !== '') {
             $this->insertComment($current, $comment, $userId);
         }
+        $selfScheduleChanged = false;
         if (array_key_exists('dependencies', $data) && is_array($data['dependencies'])) {
             $this->replaceDependencies($projectId, $id, $data['dependencies'], $userId);
+            $selfScheduleChanged = $this->recalculateSingleItemFromDependencies(
+                $id,
+                $userId,
+                'Reprogramación por cambio de dependencias',
+            );
         }
 
         $this->recalculateAncestors($this->nullableInt($current['parent_id'] ?? null));
+        $cascadeChanged = ($datesChanged || $selfScheduleChanged) ? $this->recalculateScheduleFrom($id, $userId) : false;
         $this->recalculateProjectDates($projectId);
         $newProjectEnd = $this->projectEndDate($projectId);
 
         return [
             'item' => $this->find($id),
-            'schedule_changed' => $previousProjectEnd !== $newProjectEnd,
+            'schedule_changed' => $previousProjectEnd !== $newProjectEnd || $datesChanged || $selfScheduleChanged || $cascadeChanged,
         ];
     }
 
@@ -321,6 +335,68 @@ final class WbsRepository
         return $statement->fetchAll();
     }
 
+    public function recalculateScheduleFrom(int $predecessorId, ?int $userId = null): bool
+    {
+        $this->ensureStatusEnum();
+        $predecessor = $this->find($predecessorId);
+        if (!$predecessor) {
+            return false;
+        }
+
+        $scheduleChanged = false;
+        $queue = [$predecessorId];
+        $visited = [];
+
+        while ($queue !== []) {
+            $currentId = array_shift($queue);
+            if (isset($visited[$currentId])) {
+                continue;
+            }
+            $visited[$currentId] = true;
+
+            foreach ($this->successorsFor($currentId) as $successor) {
+                $nextDates = $this->calculateSuccessorDates($successor);
+                if ($nextDates === null) {
+                    continue;
+                }
+
+                $startChanged = (string) ($successor['start_date'] ?? '') !== $nextDates['start_date'];
+                $endChanged = (string) ($successor['end_date'] ?? '') !== $nextDates['end_date'];
+                if (!$startChanged && !$endChanged) {
+                    $queue[] = (int) $successor['id'];
+                    continue;
+                }
+
+                $scheduleChanged = $this->applyScheduleDates(
+                    $successor,
+                    $nextDates,
+                    $userId,
+                    'Reprogramación automática por dependencia',
+                ) || $scheduleChanged;
+                $queue[] = (int) $successor['id'];
+            }
+        }
+
+        $this->recalculateProjectDates((int) $predecessor['project_id']);
+
+        return $scheduleChanged;
+    }
+
+    private function recalculateSingleItemFromDependencies(int $itemId, ?int $userId, string $action): bool
+    {
+        $item = $this->find($itemId);
+        if (!$item) {
+            return false;
+        }
+
+        $nextDates = $this->calculateSuccessorDates($item);
+        if ($nextDates === null) {
+            return false;
+        }
+
+        return $this->applyScheduleDates($item, $nextDates, $userId, $action);
+    }
+
     private function replaceDependencies(int $projectId, int $successorId, array $dependencies, ?int $userId): int
     {
         $statement = $this->pdo->prepare(
@@ -374,6 +450,105 @@ final class WbsRepository
         return $created;
     }
 
+    private function successorsFor(int $predecessorId): array
+    {
+        $statement = $this->pdo->prepare(
+            "SELECT w.*
+             FROM wbs_dependencies d
+             INNER JOIN wbs_items w ON w.id = d.successor_item_id
+             WHERE d.predecessor_item_id = :predecessor_id
+               AND w.is_deleted = FALSE
+             ORDER BY w.start_date, w.id",
+        );
+        $statement->execute(['predecessor_id' => $predecessorId]);
+
+        return $statement->fetchAll();
+    }
+
+    private function dependenciesForSuccessor(int $successorId): array
+    {
+        $statement = $this->pdo->prepare(
+            "SELECT d.dependency_type, d.lag_days, p.*
+             FROM wbs_dependencies d
+             INNER JOIN wbs_items p ON p.id = d.predecessor_item_id
+             WHERE d.successor_item_id = :successor_id
+               AND p.is_deleted = FALSE
+             ORDER BY d.id",
+        );
+        $statement->execute(['successor_id' => $successorId]);
+
+        return $statement->fetchAll();
+    }
+
+    private function calculateSuccessorDates(array $successor): ?array
+    {
+        $durationDays = $this->durationDays($successor);
+        $requiredStart = null;
+
+        foreach ($this->dependenciesForSuccessor((int) $successor['id']) as $predecessor) {
+            $dependencyType = (string) ($predecessor['dependency_type'] ?? 'FS');
+            $lagDays = (int) ($predecessor['lag_days'] ?? 0);
+            $candidateStart = match ($dependencyType) {
+                'FS' => $this->datePlusDays($predecessor['end_date'] ?? null, $lagDays + 1),
+                'SS' => $this->datePlusDays($predecessor['start_date'] ?? null, $lagDays),
+                'FF' => $this->datePlusDays($predecessor['end_date'] ?? null, $lagDays - $durationDays + 1),
+                'SF' => $this->datePlusDays($predecessor['start_date'] ?? null, $lagDays - $durationDays + 1),
+                default => null,
+            };
+
+            if ($candidateStart !== null && ($requiredStart === null || $candidateStart > $requiredStart)) {
+                $requiredStart = $candidateStart;
+            }
+        }
+
+        if ($requiredStart === null) {
+            return null;
+        }
+
+        return [
+            'start_date' => $requiredStart,
+            'end_date' => $this->datePlusDays($requiredStart, $durationDays - 1) ?? $requiredStart,
+        ];
+    }
+
+    private function applyScheduleDates(array $current, array $nextDates, ?int $userId, string $action): bool
+    {
+        $startChanged = (string) ($current['start_date'] ?? '') !== (string) ($nextDates['start_date'] ?? '');
+        $endChanged = (string) ($current['end_date'] ?? '') !== (string) ($nextDates['end_date'] ?? '');
+        if (!$startChanged && !$endChanged) {
+            return false;
+        }
+
+        $next = [
+            'start_date' => $nextDates['start_date'],
+            'end_date' => $nextDates['end_date'],
+            'baseline_start_date' => $nextDates['start_date'],
+            'baseline_end_date' => $nextDates['end_date'],
+            'status' => 'reprogrammed',
+        ];
+
+        $statement = $this->pdo->prepare(
+            "UPDATE wbs_items
+             SET start_date = :start_date,
+                 end_date = :end_date,
+                 baseline_start_date = :baseline_start_date,
+                 baseline_end_date = :baseline_end_date,
+                 status = :status,
+                 updated_by = :updated_by
+             WHERE id = :id AND is_deleted = FALSE",
+        );
+        $statement->execute([
+            'id' => $current['id'],
+            'updated_by' => $userId,
+            ...$next,
+        ]);
+
+        $this->insertScheduleChangeAuditLog($current, $next, $userId, $action);
+        $this->recalculateAncestors($this->nullableInt($current['parent_id'] ?? null));
+
+        return true;
+    }
+
     private function insertProgressLog(array $current, array $next, int $userId, ?string $comment): void
     {
         $statement = $this->pdo->prepare(
@@ -397,6 +572,39 @@ final class WbsRepository
         ]);
     }
 
+    private function insertScheduleChangeAuditLog(array $current, array $next, ?int $userId, string $action): void
+    {
+        $oldValues = [
+            'start_date' => $current['start_date'] ?? null,
+            'end_date' => $current['end_date'] ?? null,
+            'status' => $current['status'] ?? null,
+        ];
+        $newValues = [
+            'start_date' => $next['start_date'] ?? null,
+            'end_date' => $next['end_date'] ?? null,
+            'status' => $next['status'] ?? null,
+        ];
+
+        $statement = $this->pdo->prepare(
+            "INSERT INTO audit_logs (
+                user_id, project_id, entity_type, entity_id, action, old_values, new_values, ip_address, user_agent
+             ) VALUES (
+                :user_id, :project_id, 'wbs_item', :entity_id, :action,
+                :old_values, :new_values, :ip_address, :user_agent
+             )",
+        );
+        $statement->execute([
+            'user_id' => $userId,
+            'project_id' => $current['project_id'],
+            'entity_id' => $current['id'],
+            'action' => $action,
+            'old_values' => json_encode($oldValues, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE),
+            'new_values' => json_encode($newValues, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE),
+            'ip_address' => $_SERVER['REMOTE_ADDR'] ?? null,
+            'user_agent' => $_SERVER['HTTP_USER_AGENT'] ?? null,
+        ]);
+    }
+
     private function insertAuditLog(array $current, array $next, int $userId): void
     {
         $oldValues = [];
@@ -408,6 +616,13 @@ final class WbsRepository
             }
             $oldValues[$key] = $old;
             $newValues[$key] = $value;
+        }
+
+        if (array_key_exists('start_date', $oldValues) || array_key_exists('end_date', $oldValues)) {
+            $oldValues['start_date'] = $current['start_date'] ?? null;
+            $oldValues['end_date'] = $current['end_date'] ?? null;
+            $newValues['start_date'] = $next['start_date'] ?? null;
+            $newValues['end_date'] = $next['end_date'] ?? null;
         }
 
         if ($newValues === []) {
@@ -674,6 +889,44 @@ final class WbsRepository
     private function clampPercent(mixed $value): float
     {
         return min(100, max(0, (float) ($this->nullableFloat($value) ?? 0)));
+    }
+
+    private function durationDays(array $item): int
+    {
+        $durationDays = $this->nullableInt($item['duration_days'] ?? null);
+        if ($durationDays !== null && $durationDays > 0) {
+            return $durationDays;
+        }
+
+        $startDate = $this->dateFromString($item['start_date'] ?? null);
+        $endDate = $this->dateFromString($item['end_date'] ?? null);
+        if ($startDate !== null && $endDate !== null) {
+            return max(1, (int) $startDate->diff($endDate)->format('%r%a') + 1);
+        }
+
+        return 1;
+    }
+
+    private function datePlusDays(mixed $date, int $days): ?string
+    {
+        $value = $this->dateFromString($date);
+        if ($value === null) {
+            return null;
+        }
+
+        return $value->modify(sprintf('%+d days', $days))->format('Y-m-d');
+    }
+
+    private function dateFromString(mixed $date): ?\DateTimeImmutable
+    {
+        $value = $this->nullable($date);
+        if ($value === null) {
+            return null;
+        }
+
+        $parsed = \DateTimeImmutable::createFromFormat('!Y-m-d', (string) $value);
+
+        return $parsed ?: null;
     }
 
     private function ensureStatusEnum(): void

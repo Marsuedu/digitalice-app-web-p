@@ -57,7 +57,7 @@ $router->post('/projects', [new ProjectController($projects, $users), 'store']);
 $router->get('/projects/{id}', [new ProjectController($projects, $users), 'show']);
 $router->put('/projects/{id}', [new ProjectController($projects, $users), 'update']);
 $router->delete('/projects/{id}', [new ProjectController($projects, $users), 'destroy']);
-$router->get('/projects/{id}/dashboard', [new DashboardController($projects, $wbs, $documents), 'show']);
+$router->get('/projects/{id}/dashboard', [new DashboardController($projects, $wbs, $documents, $users), 'show']);
 $router->get('/projects/{projectId}/wbs', [new WbsController($wbs, $users), 'index']);
 $router->post('/projects/{projectId}/wbs', [new WbsController($wbs, $users), 'store']);
 $router->get('/wbs/{id}/history', [new WbsController($wbs, $users), 'history']);
@@ -68,6 +68,7 @@ $router->get('/projects/{projectId}/documents', [new DocumentController($documen
 $router->get('/wbs/{wbsId}/documents', [new DocumentController($documents, StorageManager::fromEnvironment(), $users), 'byWbs']);
 $router->get('/documents/{id}/open', [new DocumentController($documents, StorageManager::fromEnvironment(), $users), 'open']);
 $router->put('/documents/{id}', [new DocumentController($documents, StorageManager::fromEnvironment(), $users), 'update']);
+$router->delete('/documents/{id}', [new DocumentController($documents, StorageManager::fromEnvironment(), $users), 'destroy']);
 $router->post('/documents/upload', [new DocumentController($documents, StorageManager::fromEnvironment(), $users), 'upload']);
 
 try {

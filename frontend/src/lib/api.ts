@@ -1,7 +1,9 @@
 export const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
 
 export function documentOpenUrl(documentId: number): string {
-  return `${API_BASE_URL}/documents/${documentId}/open`;
+  const token = localStorage.getItem('projectdocs_token');
+  const query = token ? `?token=${encodeURIComponent(token)}` : '';
+  return `${API_BASE_URL}/documents/${documentId}/open${query}`;
 }
 
 async function request<T>(path: string, options?: RequestInit): Promise<T> {
@@ -29,11 +31,11 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  login: (email: string, password: string) =>
+  login: (email: string, password: string, recaptchaToken: string) =>
     request<{ data: { token: string; user: User } }>('/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email, password }),
+      body: JSON.stringify({ email, password, recaptcha_token: recaptchaToken }),
     }),
   getProjects: () => request<{ data: Project[] }>('/projects'),
   getUsers: () => request<{ data: User[] }>('/users'),
@@ -111,7 +113,7 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   updateWbsStatus: (id: number, status: string) =>
-    request<{ data: WbsItem }>(`/wbs/${id}/status`, {
+    request<{ data: WbsItem; meta?: { schedule_changed?: boolean } }>(`/wbs/${id}/status`, {
       method: 'PUT',
       body: JSON.stringify({ status }),
     }),
@@ -131,6 +133,10 @@ export const api = {
     request<{ data: DocumentItem }>(`/documents/${id}`, {
       method: 'PUT',
       body: JSON.stringify(payload),
+    }),
+  deleteDocument: (id: number) =>
+    request<{ data: { deleted: boolean } }>(`/documents/${id}`, {
+      method: 'DELETE',
     }),
 };
 

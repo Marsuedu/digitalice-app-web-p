@@ -507,6 +507,27 @@ final class UserRepository
         return array_map('strval', $statement->fetchAll(PDO::FETCH_COLUMN));
     }
 
+    public function hasProjectRole(int $userId, int $projectId, string $roleName): bool
+    {
+        $statement = $this->pdo->prepare(
+            "SELECT 1
+             FROM project_members pm
+             INNER JOIN roles r ON r.id = pm.role_id
+             WHERE pm.user_id = :user_id
+               AND pm.project_id = :project_id
+               AND pm.status = 'active'
+               AND r.name = :role_name
+             LIMIT 1",
+        );
+        $statement->execute([
+            'user_id' => $userId,
+            'project_id' => $projectId,
+            'role_name' => $roleName,
+        ]);
+
+        return (bool) $statement->fetchColumn();
+    }
+
     private function projectMember(int $id): ?array
     {
         $statement = $this->pdo->prepare(

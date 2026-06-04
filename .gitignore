@@ -10,6 +10,9 @@ backend/storage/uploads/*
 frontend/node_modules/
 frontend/dist/
 
+deploy_hostinger/
+produccion_completo.sql
+
 docker/mysql/
 docker/minio/*
 !docker/minio/demo-documents/

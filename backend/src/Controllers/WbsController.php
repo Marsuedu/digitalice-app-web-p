@@ -118,7 +118,16 @@ final class WbsController
             Response::error('wbs_not_found', 'No se encontró la fila WBS.', 404);
         }
 
-        Response::json(['data' => $item]);
+        $scheduleChanged = false;
+        if ($status === 'completed') {
+            // Dispara el cálculo en cascada desde el repositorio
+            $scheduleChanged = $this->wbs->recalculateScheduleFrom($id, $userId);
+        }
+
+        Response::json([
+            'data' => $item,
+            'meta' => ['schedule_changed' => $scheduleChanged]
+        ]);
     }
 
     public function update(array $params): void
@@ -201,6 +210,12 @@ final class WbsController
         if ($id <= 0 || $comment === '') {
             Response::error('invalid_payload', 'Ingresa un comentario para la actividad.', 422);
         }
+
+        $current = $this->wbs->find($id);
+        if (!$current) {
+            Response::error('wbs_not_found', 'No se encontró la fila WBS.', 404);
+        }
+        $this->requireProjectPermission($userId, (int) $current['project_id'], 'comments.write', 'No tienes permiso para comentar en esta actividad.');
 
         $item = $this->wbs->addComment($id, $comment, $userId);
         if (!$item) {
